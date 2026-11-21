@@ -237,6 +237,8 @@ void LlamaInference::set_tokens(const int* ids, int count, int offset) {
 void LlamaInference::gemm(half* C, const half* A, const half* B, int M, int N, int K) {
     if (M == 1 && gemv_supported(N)) {
         launch_gemv(C, A, B, N, K);
+    } else if (use_wmma_ && gemm_mma_supported(C, A, B, M, N, K)) {
+        launch_gemm_mma(C, A, B, M, N, K);
     } else if (use_wmma_) {
         launch_gemm_wmma(C, A, B, M, N, K);
     } else {

@@ -259,6 +259,142 @@ void launch_gemm_wmma(half* C, const half* A, const half* B,
 }
 
 // ============================================================
+//  4d: Prefill GEMM — block-tiled mma.sync with a cp.async pipeline
+//
+//  The wmma kernel has every warp load its own 16×16 A and B fragments
+//  straight from global memory, so the 16 warps of a block re-read the same
+//  data through L1. ncu on a 2002-token prefill: L1/LSU ~90% busy, DRAM
+//  2–37%, ~43% of stall cycles waiting on the MIO queue, 13–15 TFLOPS.
+//
+//  Here a block of 8 warps computes a 128×128 C tile:
+//    - A [128×32] and B [32×128] k-tiles are copied to shared memory with
+//      cp.async (16 B per instruction), 3 stages in flight.
+//    - Each warp computes 64×32 (4×4 m16n8 tiles, 64 FP32 accumulators per
+//      thread). A fragments come from ldmatrix, B fragments from
+//      ldmatrix.trans (B is row-major [K, N]), so the MMA sees B column-major.
+//    - Shared tiles are XOR-swizzled in 16 B chunks so the 8 rows one
+//      ldmatrix phase reads land in 8 different bank groups.
+//  Needs K % 32 == 0, N % 128 == 0 and 16-byte aligned A/B/C; rows past M are
+//  zero-filled on load and masked on store.
+// ============================================================
+
+#include "kernels/mma_ptx.cuh"
+
+namespace {
+
+constexpr int MG_BM = 128, MG_BN = 128, MG_BK = 32, MG_STAGES = 3, MG_THREADS = 256;
+constexpr int MG_A_HALVES = MG_BM * MG_BK;   // per stage
+constexpr int MG_B_HALVES = MG_BK * MG_BN;
+constexpr int MG_SMEM_BYTES = MG_STAGES * (MG_A_HALVES + MG_B_HALVES) * (int)sizeof(half);
+
+// A tile row = 32 halves = 4 chunks (64 B, two rows per 128 B line): chunk c of row r at c ^ ((r/2) % 4)
+__device__ __forceinline__ int a_off(int r, int c) { return r * MG_BK + ((c ^ (r >> 1)) & 3) * 8; }
+// B tile row = 128 halves = 16 chunks: the low 3 bits of the chunk index are XORed with r % 8
+__device__ __forceinline__ int b_off(int r, int c) { return r * MG_BN + (((c ^ r) & 7) | (c & 8)) * 8; }
+
+__global__ void __launch_bounds__(MG_THREADS, 2)
+gemm_mma_kernel(half* __restrict__ C, const half* __restrict__ A, const half* __restrict__ B,
+                int M, int N, int K) {
+    using namespace fa;
+    extern __shared__ __align__(128) half mg_smem[];
+    half* sA = mg_smem;                              // [STAGES][BM*BK]
+    half* sB = mg_smem + MG_STAGES * MG_A_HALVES;    // [STAGES][BK*BN]
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = warp >> 2, wn = warp & 3;         // 2 × 4 warps, 64 × 32 each
+    const int bm = blockIdx.y * MG_BM, bn = blockIdx.x * MG_BN;
+    const int ktiles = K / MG_BK;
+
+    auto load = [&](int stage, int kt) {
+        half* a = sA + stage * MG_A_HALVES;
+        half* b = sB + stage * MG_B_HALVES;
+        const int k0 = kt * MG_BK;
+#pragma unroll
+        for (int j = 0; j < 2; j++) {                // A: 128 rows × 4 chunks
+            int i = tid + j * MG_THREADS, r = i >> 2, c = i & 3;
+            bool in = bm + r < M;
+            cp_async16(a + a_off(r, c), A + (size_t)(in ? bm + r : 0) * K + k0 + c * 8, in);
+        }
+#pragma unroll
+        for (int j = 0; j < 2; j++) {                // B: 32 rows × 16 chunks
+            int i = tid + j * MG_THREADS, r = i >> 4, c = i & 15;
+            cp_async16(b + b_off(r, c), B + (size_t)(k0 + r) * N + bn + c * 8, true);
+        }
+    };
+
+    float acc[4][4][4] = {};
+
+#pragma unroll
+    for (int s = 0; s < MG_STAGES - 1; s++) {
+        if (s < ktiles) load(s, s);
+        cp_async_commit();
+    }
+
+    for (int kt = 0; kt < ktiles; kt++) {
+        cp_async_wait<MG_STAGES - 2>();   // k-tile kt has landed
+        __syncthreads();                  // ...for every thread, and stage kt-1 is free
+        int nt = kt + MG_STAGES - 1;
+        if (nt < ktiles) load(nt % MG_STAGES, nt);
+        cp_async_commit();
+
+        const half* a = sA + (kt % MG_STAGES) * MG_A_HALVES;
+        const half* b = sB + (kt % MG_STAGES) * MG_B_HALVES;
+#pragma unroll
+        for (int kk = 0; kk < MG_BK; kk += 16) {
+            uint32_t af[4][4], bf[4][2];
+#pragma unroll
+            for (int mi = 0; mi < 4; mi++)
+                ldsm_x4(af[mi], a + a_off(wm * 64 + mi * 16 + (lane & 15), (kk >> 3) + (lane >> 4)));
+#pragma unroll
+            for (int nj = 0; nj < 2; nj++) {
+                uint32_t r[4];
+                ldsm_x4_t(r, b + b_off(kk + (lane & 7) + ((lane >> 3) & 1) * 8,
+                                       ((wn * 32 + nj * 16) >> 3) + (lane >> 4)));
+                bf[2 * nj][0] = r[0]; bf[2 * nj][1] = r[1];
+                bf[2 * nj + 1][0] = r[2]; bf[2 * nj + 1][1] = r[3];
+            }
+#pragma unroll
+            for (int mi = 0; mi < 4; mi++)
+#pragma unroll
+                for (int ni = 0; ni < 4; ni++)
+                    mma16816(acc[mi][ni], af[mi], bf[ni][0], bf[ni][1]);
+        }
+    }
+
+    // m16n8 accumulator: c0,c1 at (lane/4, 2·(lane%4) + {0,1}), c2,c3 eight rows down
+#pragma unroll
+    for (int mi = 0; mi < 4; mi++) {
+        int row = bm + wm * 64 + mi * 16 + (lane >> 2);
+#pragma unroll
+        for (int ni = 0; ni < 4; ni++) {
+            int col = bn + wn * 32 + ni * 8 + (lane & 3) * 2;
+            if (row < M)
+                *reinterpret_cast<uint32_t*>(C + (size_t)row * N + col) = pack_half2(acc[mi][ni][0], acc[mi][ni][1]);
+            if (row + 8 < M)
+                *reinterpret_cast<uint32_t*>(C + (size_t)(row + 8) * N + col) = pack_half2(acc[mi][ni][2], acc[mi][ni][3]);
+        }
+    }
+}
+
+}  // namespace
+
+bool gemm_mma_supported(const half* C, const half* A, const half* B, int M, int N, int K) {
+    return M > 0 && K > 0 && K % MG_BK == 0 && N % MG_BN == 0 &&
+           (uintptr_t)A % 16 == 0 && (uintptr_t)B % 16 == 0 && (uintptr_t)C % 16 == 0;
+}
+
+void launch_gemm_mma(half* C, const half* A, const half* B, int M, int N, int K) {
+    static bool configured = false;
+    if (!configured) {   // ask for the full shared-memory carveout so two 48 KB blocks fit per SM
+        CUDA_CHECK(cudaFuncSetAttribute(gemm_mma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, MG_SMEM_BYTES));
+        CUDA_CHECK(cudaFuncSetAttribute(gemm_mma_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+        configured = true;
+    }
+    dim3 grid(N / MG_BN, cdiv(M, MG_BM));
+    gemm_mma_kernel<<<grid, MG_THREADS, MG_SMEM_BYTES>>>(C, A, B, M, N, K);
+}
+
+// ============================================================
 //  4e: Decode GEMV — y[N] = x[K] × W[K,N]   (the M=1 case)
 //
 //  At M=1 every weight element is used exactly once, so the only

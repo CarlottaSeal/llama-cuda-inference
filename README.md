@@ -11,14 +11,15 @@ capital and largest city. Paris is the most populous urban area in the European 
 
 **Status:** runs the official `meta-llama/Llama-3.2-1B` checkpoint end to end. Greedy output
 matches HF `transformers` token for token on the prompts checked (see [Correctness](#correctness)).
-Every kernel is also unit-tested against a CPU reference (17 tests), and the forward pass runs
+Every kernel is also unit-tested against a CPU reference (18 tests), and the forward pass runs
 clean under `compute-sanitizer`. Decode runs at ~273 tok/s at 128 tokens and ~254 tok/s for 200
 tokens after an 1802-token prompt. A split-KV decode attention kernel keeps long contexts from slowing it down. It started at ~14.6:
 transposing weights at load time brought it to ~51, a dedicated M=1 GEMV to ~200, fusing
 Q/K/V into one projection added ~6%, fusing gate/up another ~2%, and replaying each decode step
 from a CUDA Graph ~10% (~273 tok/s at 128 tokens). The large decode projections stream weights at 92–95% of
 DRAM bandwidth. Prefill attention runs on Tensor Cores (a port of the author's FlashAttention-lite
-v5), and with gate/up fused a 2K-token prefill takes ~236 ms, down from ~715 ms; see [Performance](#performance).
+v5), and the projections use a block-tiled `mma.sync` GEMM at 70–78 TFLOPS, so a 2K-token prefill
+takes ~55 ms, down from ~715 ms; see [Performance](#performance).
 
 ## Architecture
 
@@ -53,7 +54,8 @@ Every kernel is written from first principles. Three optimization levels for GEM
 | **RoPE** | `rope.cu` | 1 thread per dim pair | HF rotate_half pairing (i, i+d/2), Llama 3 frequency scaling |
 | **GEMM Naive** | `gemm.cu` | 1 thread per output | O(MNK) global loads — the baseline |
 | **GEMM Tiled** | `gemm.cu` | 32×32 shmem tiles | 32× fewer global memory loads, collaborative loading |
-| **GEMM wmma** | `gemm.cu` | Tensor Core 16×16×16 | `nvcuda::wmma` fragments, 4×4 warp grid, FP16→FP32 accumulate |
+| **GEMM wmma** | `gemm.cu` | Tensor Core 16×16×16 | `nvcuda::wmma` fragments, 4×4 warp grid, FP16→FP32 accumulate (fallback for shapes the mma GEMM can't take) |
+| **GEMM mma.sync** | `gemm.cu` | 128×128 tile per block, 64×32 per warp | 3-stage cp.async pipeline, XOR-swizzled shmem, `ldmatrix` (+`.trans` for B), `mma.sync` m16n8k16 (prefill) |
 | **Decode GEMV** | `gemm.cu` | 64 columns per block, split-K | 128-bit weight loads, block reduce, last-block split-K reduction (one launch, deterministic) |
 | **Attention Naive** | `attention.cu` | Materialize S matrix | 3-pass (QK^T → causal mask + softmax → SV), shmem for scores |
 | **Flash Attention** | `attention.cu` | Online softmax over KV tiles | KV tiles of 32, running (m, l, O) — O(head_dim) memory per block (prefill) |
@@ -62,7 +64,7 @@ Every kernel is written from first principles. Three optimization levels for GEM
 
 ### GEMM Optimization Path
 
-The three GEMM variants demonstrate a clear optimization progression:
+The GEMM variants demonstrate a clear optimization progression:
 
 **Naive** → Each thread computes one output element. `M×N` threads, each does `K` multiply-adds from global memory.
 ```
@@ -87,7 +89,15 @@ wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
 ```
 Edge tiles (decode has M=1, and N/K need not be multiples of 16) take the staged path and a masked store, so the kernel is safe for any shape.
 
-**GEMV (decode, M=1)** → With one token, every projection is `y[N] = x[K] × W[K,N]`, and each weight element is used exactly once. The job is to stream `W` at DRAM bandwidth, so no Tensor Cores and no reuse. `gemm()` sends every M=1 call (all decode projections, and the LM head in both prefill and decode) here, and everything else to wmma.
+**mma.sync (block-tiled Tensor Core)** → The wmma kernel's warps share nothing: each reads its own fragments from global memory, so on a 2002-token prefill ncu showed L1/LSU ~90% busy, DRAM 2–37%, ~40% of stalls waiting on the MIO queue, and 13–15 TFLOPS. The prefill GEMM now stages tiles in shared memory and reuses them across the block:
+```
+block = 256 threads (2×4 warps) owns C[128×128]; warp owns 64×32 = 4×4 m16n8 tiles (64 FP32 acc/thread)
+3-stage ring of A[128×32] + B[32×128] tiles (48 KB), filled with cp.async 16 B copies
+per k-tile: wait for stage kt → __syncthreads → issue cp.async for kt+2 → 2 × (4 ldmatrix A, 2 ldmatrix.trans B, 16 mma)
+```
+B is stored row-major `[K, N]`, so `ldmatrix.trans` hands the MMA its column-major operand directly. Shared tiles are XOR-swizzled in 16-byte chunks (A: chunk ^ (row/2 % 4), B: chunk ^ (row % 8)), so each 8-row `ldmatrix` phase hits 8 different bank groups. Rows past M are zero-filled by cp.async and masked on store. It needs K % 32 == 0, N % 128 == 0 and 16-byte aligned pointers, which every Llama 3.2 1B prefill projection meets; anything else falls back to wmma. See [Prefill GEMM](#prefill-gemm) for numbers.
+
+**GEMV (decode, M=1)** → With one token, every projection is `y[N] = x[K] × W[K,N]`, and each weight element is used exactly once. The job is to stream `W` at DRAM bandwidth, so no Tensor Cores and no reuse. `gemm()` sends every M=1 call (all decode projections, and the LM head in both prefill and decode) here, and everything else to the mma.sync GEMM (or wmma).
 ```
 block = 256 threads, owns 64 columns
   lane → (row group = lane/8, column group = lane%8)
@@ -179,7 +189,7 @@ llama-cuda-inference/
 │   │   ├── rmsnorm.cu                  # RMSNorm with warp shuffle
 │   │   ├── softmax.cu                  # Numerically stable softmax
 │   │   ├── rope.cu                     # Rotary Position Embedding
-│   │   ├── gemm.cu                     # 3 GEMM variants (naive/tiled/wmma)
+│   │   ├── gemm.cu                     # GEMM variants (naive/tiled/wmma/mma.sync) + decode GEMV
 │   │   └── attention.cu                # Naive + Flash Attention with GQA
 │   ├── model/
 │   │   ├── inference.cu                # Forward pass orchestration
@@ -535,6 +545,42 @@ a first set of 3 runs gave 170.0–233.2 before and 136.6–162.2 after. A repea
 143.2–241.9 before and 227.8–245.9 after, so 32-token decode here is noise of about ±50 tok/s. `compute-sanitizer`
 memcheck on a 132-token prefill (ragged last tile) plus 2 decode steps reports 0 errors.
 
+### Prefill GEMM
+
+[Block-tiled mma.sync GEMM](#gemm-optimization-path) vs. the wmma kernel, ncu on layer 0 of a
+2002-token prefill (M = 2002):
+
+| Projection | N × K | wmma | mma.sync | TFLOPS (wmma → mma) |
+|---|---|---|---|---|
+| qkv | 3072 × 2048 | 1.74 ms | **357 µs** | 14.5 → 70.5 |
+| o | 2048 × 2048 | 1.12 ms | **240 µs** | 15.0 → 69.9 |
+| gate/up | 16384 × 2048 | 9.42 ms | **1.73 ms** | 14.3 → 77.6 |
+| down | 2048 × 8192 | 5.15 ms | **944 µs** | 13.0 → 71.2 |
+
+For the new kernel ncu reports SM throughput 82–92% and DRAM 7–13% (64% for gate/up, whose B is
+64 MB). The top stall reason is now waiting for the execution pipe, ~22 of ~33 cycles between
+issues. 124 registers per thread and 48 KB of shared memory per block give 2 blocks (16 warps) per
+SM, 33% theoretical occupancy. o and down are 256 blocks on 70 SMs × 2, i.e. 1.83 waves, so their
+last wave is partly empty.
+
+End to end, interleaved with `c16c239`, 3 s idle before every run (GPU ≤ 3% before each):
+
+| Prompt tokens | Before | After |
+|---|---|---|
+| 132  | 24.6–25.4 ms | **10.8–11.2 ms** |
+| 512  | 57.7–58.5 ms | **16.4–20.9 ms** |
+| 1022 | 134.8–149.3 ms | **28.0–39.4 ms** (28.0, 28.6 after a first run of 39.4) |
+| 2002 | 235.2–243.2 ms | **54.9–78.0 ms** (54.9, 55.6 after a first run of 78.0) |
+
+In one nsys run of the 2002-token prefill (span 77.8 ms, one of the slow first runs) the GEMMs
+are 85.5% of kernel time, prefill attention 4.7%, `silu_mul_interleaved` 4.6%, the LM-head GEMV
+1.7%, residual adds 1.6%. Generated text is identical to `c16c239` on both
+[Correctness](#correctness) prompts and the 2002-token prompt. Decode doesn't use this kernel
+(M = 1 goes to the GEMV); 3 interleaved 128-token runs gave 224.6–253.0 tok/s before and
+225.7–253.1 after, i.e. noise. 18/18 unit tests pass (the new test checks 6 shapes, including
+M = 1, ragged M and K = 8192, against an FP64 reference to 1e-3 relative), and `compute-sanitizer`
+memcheck, racecheck and synccheck report 0 errors on a 132-token prefill.
+
 To sweep prefill and decode throughput:
 ```bash
 ./scripts/benchmark.sh ./models/Llama-3.2-1B [build_dir]
@@ -550,20 +596,19 @@ Done:
 - **Tensor Core prefill attention** (see [Tensor Core Prefill Attention](#tensor-core-prefill-attention)): FlashAttention-lite v5 ported with causal tile skip, GQA, query offset and strided KV. Prefill attention at 2002 tokens goes from 448 to 3.9 ms, and the 2K-token prefill from ~715 to ~275 ms.
 - **Fused gate/up projection** (see [Fused gate/up projection](#fused-gategup-projection)): W_gate and W_up interleaved in 32-column groups; decode runs one GEMV with SwiGLU in its epilogue, prefill one wmma GEMM. +2.4% decode at 128 tokens, −12.6% prefill at 2002 tokens.
 - **CUDA Graph decode** (see [CUDA Graph decode](#cuda-graph-decode)): one captured step replayed per token, positions read on the device, argmax writes the next input token, host one step behind. Idle per step 550 → 168 µs; +10% decode at 128 tokens.
+- **Block-tiled mma.sync prefill GEMM** (see [Prefill GEMM](#prefill-gemm)): shared-memory tiles reused by 8 warps, 3-stage cp.async, swizzled `ldmatrix`, `mma.sync`. 13–15 → 70–78 TFLOPS; 2K-token prefill ~236 → ~55 ms.
 
 Not implemented yet, in the order the measurements suggest:
 
 1. **Decode kernel time** — with graphs, a step is 95% kernel time (3.41 ms). Argmax is one ~70 µs single-block launch per token; a multi-block argmax would cut most of that. The remaining ~168 µs idle per step comes from gaps between the 197 graph nodes; fewer, larger kernels (e.g. fusing RMSNorm and residual adds into neighbouring kernels) would shrink both.
 
-2. **GEMM (prefill): shared tile reuse + double buffering** — ~95% of a 2K-token prefill's GPU time. With gate/up fused, the same work in one launch twice as wide took 24% less time, which isn't explained yet; ncu on this kernel is the first step. Each warp in the wmma kernel loads its own A and B fragments, so the 16 warps in a block don't share tiles, and loads and MMAs run back to back. Block-level shared-memory tiles with double buffering would cut global traffic and hide load latency.
+2. **Prefill GEMM tail and epilogue** — the mma.sync GEMM is pipe-bound at 70–78 TFLOPS, but o and down run 1.83 waves, and the epilogue writes 4-byte half2 stores straight from the accumulators. Split-K or a 128×64 tile for N = 2048, and an shmem-staged 16-byte store, are the next things to try. `silu_mul_interleaved` (4.6%) could also fold into the gate/up GEMM's epilogue.
 
-3. **GEMM: Swizzled shared memory** — Not yet profiled for bank conflicts. If ncu shows them on the staged path, XOR-swizzled layouts (as in CUTLASS, and as the prefill attention kernel already uses) remove them.
+3. **KV Cache quantization** — Storing the KV cache in INT8/FP8 would halve its memory and allow longer sequences. Requires dequantize-on-the-fly in the attention kernel.
 
-4. **KV Cache quantization** — Storing the KV cache in INT8/FP8 would halve its memory and allow longer sequences. Requires dequantize-on-the-fly in the attention kernel.
+4. **PagedAttention** — The current contiguous KV cache wastes memory on short sequences. Paged allocation (vLLM-style) enables efficient batching of variable-length sequences.
 
-5. **PagedAttention** — The current contiguous KV cache wastes memory on short sequences. Paged allocation (vLLM-style) enables efficient batching of variable-length sequences.
-
-6. **Speculative decoding** — A smaller draft model proposes tokens, and the full model verifies them in parallel. Reported to give 2–3× effective decode speedup.
+5. **Speculative decoding** — A smaller draft model proposes tokens, and the full model verifies them in parallel. Reported to give 2–3× effective decode speedup.
 
 ## Limitations
 

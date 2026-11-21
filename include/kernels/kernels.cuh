@@ -35,6 +35,10 @@ void launch_rope(half* q, half* k, int seq_len, int num_q_heads, int num_kv_head
 void launch_gemm_naive(half* C, const half* A, const half* B, int M, int N, int K);
 void launch_gemm_tiled(half* C, const half* A, const half* B, int M, int N, int K);
 void launch_gemm_wmma(half* C, const half* A, const half* B, int M, int N, int K);
+// Prefill GEMM: 128×128 block tiles, cp.async pipeline, ldmatrix + mma.sync.
+// Needs K % 32 == 0, N % 128 == 0 and 16-byte aligned pointers; any M.
+bool gemm_mma_supported(const half* C, const half* A, const half* B, int M, int N, int K);
+void launch_gemm_mma(half* C, const half* A, const half* B, int M, int N, int K);
 // Decode GEMV: y[N] = x[K] × W[K,N] (row-major W). Needs N % 8 == 0.
 bool gemv_supported(int N);
 void launch_gemv(half* y, const half* x, const half* W, int N, int K);

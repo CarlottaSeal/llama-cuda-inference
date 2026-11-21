@@ -918,6 +918,64 @@ bool test_gemm_wmma_edges() {
     return true;
 }
 
+bool test_gemm_mma() {
+    printf("Testing GEMM mma.sync (prefill)... ");
+
+    // One tile, ragged M (single row, partial last block tile), several k-tiles
+    // and stage wrap-arounds, and the Llama K=8192 down projection.
+    // C is exactly M*N so compute-sanitizer flags any overrun.
+    const int shapes[][3] = {  // {M, N, K}
+        {1, 128, 32}, {7, 256, 64}, {128, 128, 96}, {130, 384, 2048}, {65, 256, 8192}, {300, 640, 1024},
+    };
+    double worst = 0;
+    for (const auto& s : shapes) {
+        int M = s[0], N = s[1], K = s[2];
+        std::vector<half> hA((size_t)M * K), hB((size_t)K * N);
+        for (size_t i = 0; i < hA.size(); i++) hA[i] = __float2half(((int)((i * 7 + 3) % 200) - 100) * 0.01f);
+        for (size_t i = 0; i < hB.size(); i++) hB[i] = __float2half(((int)((i * 13 + 5) % 170) - 85) * 0.002f);
+
+        // Reference in double from the same FP16 inputs
+        std::vector<double> ref((size_t)M * N, 0.0);
+        for (int i = 0; i < M; i++)
+            for (int k = 0; k < K; k++) {
+                double a = __half2float(hA[(size_t)i * K + k]);
+                const half* brow = &hB[(size_t)k * N];
+                double* crow = &ref[(size_t)i * N];
+                for (int j = 0; j < N; j++) crow[j] += a * __half2float(brow[j]);
+            }
+
+        half *d_A, *d_B, *d_C;
+        CUDA_CHECK(cudaMalloc(&d_A, hA.size() * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_B, hB.size() * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_C, (size_t)M * N * sizeof(half)));
+        CUDA_CHECK(cudaMemcpy(d_A, hA.data(), hA.size() * sizeof(half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_B, hB.data(), hB.size() * sizeof(half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_C, 0xff, (size_t)M * N * sizeof(half)));
+        TEST_ASSERT(gemm_mma_supported(d_C, d_A, d_B, M, N, K), "mma GEMM should support this shape");
+        launch_gemm_mma(d_C, d_A, d_B, M, N, K);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<half> hC((size_t)M * N);
+        CUDA_CHECK(cudaMemcpy(hC.data(), d_C, hC.size() * sizeof(half), cudaMemcpyDeviceToHost));
+        cudaFree(d_A); cudaFree(d_B); cudaFree(d_C);
+
+        // FP32 accumulation, one FP16 rounding at the end
+        for (size_t i = 0; i < hC.size(); i++) {
+            double got = __half2float(hC[i]), err = fabs(got - ref[i]);
+            double tol = 1e-3 * fabs(ref[i]) + 1e-3;
+            if (!(err <= tol)) {
+                fprintf(stderr, "  M=%d N=%d K=%d mismatch at [%zu][%zu]: got %f, expected %f\n",
+                        M, N, K, i / N, i % N, got, ref[i]);
+                return false;
+            }
+            worst = fmax(worst, err / (fabs(ref[i]) + 1e-3));
+        }
+    }
+    TEST_ASSERT(!gemm_mma_supported(nullptr, nullptr, nullptr, 8, 2048 + 64, 2048), "N % 128 != 0 must fall back");
+    TEST_ASSERT(!gemm_mma_supported(nullptr, nullptr, nullptr, 8, 2048, 2048 + 16), "K % 32 != 0 must fall back");
+    printf("PASSED (max rel err %.2e)\n", worst);
+    return true;
+}
+
 bool test_gemv() {
     printf("Testing decode GEMV... ");
 
@@ -1487,6 +1545,7 @@ int main() {
     run(test_gemm_wmma,      "GEMM wmma");
     run(test_gemm_realistic, "GEMM Realistic");
     run(test_gemm_wmma_edges, "GEMM wmma edges");
+    run(test_gemm_mma,        "GEMM mma.sync");
     run(test_gemv,            "Decode GEMV");
     run(test_gate_up_fused,   "Fused gate/up + SwiGLU");
 
