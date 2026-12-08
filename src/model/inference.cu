@@ -280,6 +280,12 @@ void LlamaInference::forward_impl(const LlamaWeights& weights, int seq_len, int 
 
     int kv_len = start_pos + seq_len;  // total KV length after this pass (host mode)
 
+    // Decode: RMSNorm runs inside the GEMV that consumes it, and the residual
+    // adds inside the GEMV that produces them
+    const bool fused = seq_len == 1 && gemv_norm_supported(C::hidden_size) &&
+                       gemv_supported(C::qkv_dim) && gemv_supported(2 * C::intermediate_size) &&
+                       gemv_supported(C::hidden_size);
+
     // ---- Step 1: Embedding lookup ----
     // hidden[seq_len, hidden_size] = embedding_table[token_ids[start_pos:]]
     launch_embedding(buf_.hidden, weights.embedding,
@@ -292,12 +298,16 @@ void LlamaInference::forward_impl(const LlamaWeights& weights, int seq_len, int 
 
         // ========== Attention Block ==========
 
-        // 2a. RMSNorm(hidden) → hidden2
-        launch_rmsnorm(buf_.hidden2, buf_.hidden, layer.attn_norm,
-                       seq_len, C::hidden_size, C::rms_norm_eps);
-
-        // 2b. Fused QKV projection: qkv[seq, q|k|v] = hidden2[seq, hidden] × W_qkv
-        gemm(buf_.qkv, buf_.hidden2, layer.qkv_proj, seq_len, C::qkv_dim, C::hidden_size);
+        // 2a–b. RMSNorm(hidden), then the fused QKV projection
+        //       qkv[seq, q|k|v] = norm(hidden)[seq, hidden] × W_qkv
+        if (fused) {
+            launch_gemv(buf_.qkv, buf_.hidden, layer.qkv_proj, C::qkv_dim, C::hidden_size,
+                        layer.attn_norm, C::rms_norm_eps);
+        } else {
+            launch_rmsnorm(buf_.hidden2, buf_.hidden, layer.attn_norm,
+                           seq_len, C::hidden_size, C::rms_norm_eps);
+            gemm(buf_.qkv, buf_.hidden2, layer.qkv_proj, seq_len, C::qkv_dim, C::hidden_size);
+        }
 
         // 2c. Split: Q → q buffer, K/V → KV cache rows [start_pos .. start_pos+seq_len)
         //     (with d_pos the cache bases are passed and the row is found on the device)
@@ -348,50 +358,54 @@ void LlamaInference::forward_impl(const LlamaWeights& weights, int seq_len, int 
                 C::num_q_heads, C::num_kv_heads, C::head_dim, scale);
         }
 
-        // 2i. O projection: ffn_out[seq, hidden] = attn_out[seq, q_dim] × W_o^T
-        gemm(buf_.ffn_out, buf_.attn_out, layer.o_proj, seq_len, C::hidden_size, C::q_dim);
-
-        // 2j. Residual: hidden += ffn_out
-        launch_residual_add(buf_.hidden, buf_.hidden, buf_.ffn_out,
-                            seq_len * C::hidden_size);
+        // 2i–j. O projection and residual: hidden += attn_out[seq, q_dim] × W_o
+        if (fused) {
+            launch_gemv_residual(buf_.hidden, buf_.attn_out, layer.o_proj, C::hidden_size, C::q_dim);
+        } else {
+            gemm(buf_.ffn_out, buf_.attn_out, layer.o_proj, seq_len, C::hidden_size, C::q_dim);
+            launch_residual_add(buf_.hidden, buf_.hidden, buf_.ffn_out,
+                                seq_len * C::hidden_size);
+        }
 
         // ========== FFN Block ==========
 
-        // 2k. RMSNorm(hidden) → hidden2
-        launch_rmsnorm(buf_.hidden2, buf_.hidden, layer.ffn_norm,
-                       seq_len, C::hidden_size, C::rms_norm_eps);
-
-        // 2l. Fused gate/up projection + SiLU(gate) × up → gate[seq, intermediate]
-        if (seq_len == 1 && gemv_supported(2 * C::intermediate_size)) {
-            // Decode: one GEMV over the interleaved W_gate|W_up, SwiGLU in its epilogue
-            launch_gemv_swiglu(buf_.gate, buf_.hidden2, layer.gate_up_proj,
-                               C::intermediate_size, C::hidden_size);
+        // 2k–l. RMSNorm(hidden), fused gate/up projection + SiLU(gate) × up → gate[seq, intermediate]
+        if (fused) {
+            // Decode: one GEMV over the interleaved W_gate|W_up, RMSNorm in its
+            // prologue and SwiGLU in its epilogue
+            launch_gemv_swiglu(buf_.gate, buf_.hidden, layer.gate_up_proj,
+                               C::intermediate_size, C::hidden_size,
+                               layer.ffn_norm, C::rms_norm_eps);
         } else {
+            launch_rmsnorm(buf_.hidden2, buf_.hidden, layer.ffn_norm,
+                           seq_len, C::hidden_size, C::rms_norm_eps);
             // Prefill: one GEMM into gate_up[seq, 2·intermediate], then SwiGLU
             gemm(buf_.gate_up, buf_.hidden2, layer.gate_up_proj,
                  seq_len, 2 * C::intermediate_size, C::hidden_size);
             launch_silu_mul_interleaved(buf_.gate, buf_.gate_up, seq_len, C::intermediate_size);
         }
 
-        // 2m. Down projection: ffn_out[seq, hidden] = gate[seq, intermediate] × W_down^T
-        gemm(buf_.ffn_out, buf_.gate, layer.down_proj, seq_len, C::hidden_size, C::intermediate_size);
-
-        // 2n. Residual: hidden += ffn_out
-        launch_residual_add(buf_.hidden, buf_.hidden, buf_.ffn_out,
-                            seq_len * C::hidden_size);
+        // 2m–n. Down projection and residual: hidden += gate[seq, intermediate] × W_down
+        if (fused) {
+            launch_gemv_residual(buf_.hidden, buf_.gate, layer.down_proj, C::hidden_size,
+                                 C::intermediate_size);
+        } else {
+            gemm(buf_.ffn_out, buf_.gate, layer.down_proj, seq_len, C::hidden_size, C::intermediate_size);
+            launch_residual_add(buf_.hidden, buf_.hidden, buf_.ffn_out,
+                                seq_len * C::hidden_size);
+        }
     }
 
-    // ---- Step 3: Final RMSNorm ----
-    launch_rmsnorm(buf_.hidden2, buf_.hidden, weights.final_norm,
-                   seq_len, C::hidden_size, C::rms_norm_eps);
-
-    // ---- Step 4: LM Head (only for last token) ----
-    // hidden2[last_token, hidden_size] × lm_head^T → logits[vocab_size]
-    // lm_head is stored as [hidden_size, vocab_size]
-    half* last_hidden = buf_.hidden2 + (size_t)(seq_len - 1) * C::hidden_size;
-
-    // GEMM: [1, hidden] × [hidden, vocab_size] → [1, vocab_size]
-    gemm(buf_.logits_half, last_hidden, weights.lm_head, 1, C::vocab_size, C::hidden_size);
+    // ---- Step 3–4: Final RMSNorm and LM head, last token only ----
+    // logits[vocab] = norm(hidden[last]) × lm_head, lm_head stored [hidden_size, vocab_size]
+    half* last_hidden = buf_.hidden + (size_t)(seq_len - 1) * C::hidden_size;
+    if (gemv_supported(C::vocab_size) && gemv_norm_supported(C::hidden_size)) {
+        launch_gemv(buf_.logits_half, last_hidden, weights.lm_head, C::vocab_size, C::hidden_size,
+                    weights.final_norm, C::rms_norm_eps);
+    } else {
+        launch_rmsnorm(buf_.hidden2, last_hidden, weights.final_norm, 1, C::hidden_size, C::rms_norm_eps);
+        gemm(buf_.logits_half, buf_.hidden2, weights.lm_head, 1, C::vocab_size, C::hidden_size);
+    }
 }
 
 // ============================================================

@@ -40,15 +40,22 @@ void launch_gemm_wmma(half* C, const half* A, const half* B, int M, int N, int K
 bool gemm_mma_supported(const half* C, const half* A, const half* B, int M, int N, int K);
 void launch_gemm_mma(half* C, const half* A, const half* B, int M, int N, int K);
 // Decode GEMV: y[N] = x[K] × W[K,N] (row-major W). Needs N % 8 == 0.
+// With norm_w, x is first replaced by RMSNorm(x) * norm_w (same result as
+// launch_rmsnorm into a buffer); needs gemv_norm_supported(K).
 bool gemv_supported(int N);
-void launch_gemv(half* y, const half* x, const half* W, int N, int K);
+bool gemv_norm_supported(int K);
+void launch_gemv(half* y, const half* x, const half* W, int N, int K,
+                 const half* norm_w = nullptr, float eps = 0.0f);
+// y[N] += x[K] × W[K,N], rounded like a GEMV followed by launch_residual_add.
+void launch_gemv_residual(half* y, const half* x, const half* W, int N, int K);
 
 // Fused gate/up: W_gate_up is [K, 2*I] with gate and up columns interleaved in
 // groups of GATE_UP_GROUP: g[0:32] u[0:32] g[32:64] u[32:64] ... One GEMV block
 // (64 columns) then holds matching gate and up outputs.
 constexpr int GATE_UP_GROUP = 32;
 // Decode: out[I] = silu(x·W_gate) * (x·W_up) in one launch. Needs I % GATE_UP_GROUP == 0.
-void launch_gemv_swiglu(half* out, const half* x, const half* W_gate_up, int I, int K);
+void launch_gemv_swiglu(half* out, const half* x, const half* W_gate_up, int I, int K,
+                        const half* norm_w = nullptr, float eps = 0.0f);
 // Prefill: out[rows, I] = silu(gate) * up, read from the interleaved [rows, 2*I] GEMM output.
 void launch_silu_mul_interleaved(half* out, const half* gate_up, int rows, int I);
 

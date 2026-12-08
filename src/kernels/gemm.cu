@@ -414,12 +414,22 @@ void launch_gemm_mma(half* C, const half* A, const half* B, int M, int N, int K)
 //    partials in split order and writes FP16. One launch, and the
 //    summation order is fixed, so results are deterministic.
 //  Requires N % 8 == 0 and 16-byte aligned W (cudaMalloc is).
+//
+//  Fusions for the decode step, each dropping one kernel:
+//    NORM: x is the raw hidden state; every block computes its
+//      RMSNorm into shared memory first (x is 4 KB and sits in L2),
+//      with the same summation order as rmsnorm_kernel, so the
+//      normalized vector is bit-identical to the unfused one.
+//    GEMV_RESIDUAL: y += x × W, rounded like residual_add_kernel.
 // ============================================================
 
 constexpr int GEMV_COLS    = 64;                 // columns per block
 constexpr int GEMV_THREADS = 256;
 constexpr int GEMV_ROWS    = GEMV_THREADS / 8;   // rows per block step (32)
 constexpr int GEMV_MAX_PARTIAL_BLOCKS = 1024;    // cap on split * col_blocks when split > 1
+constexpr int GEMV_NORM_MAX_K = 2048;            // NORM keeps the whole normalized x in shmem
+
+enum { GEMV_PLAIN, GEMV_SWIGLU, GEMV_RESIDUAL };
 
 __device__ float    g_gemv_ws[GEMV_MAX_PARTIAL_BLOCKS * GEMV_COLS];
 __device__ unsigned g_gemv_count[GEMV_MAX_PARTIAL_BLOCKS];
@@ -427,15 +437,19 @@ __device__ unsigned g_gemv_count[GEMV_MAX_PARTIAL_BLOCKS];
 static_assert(GEMV_COLS == 2 * GATE_UP_GROUP, "a GEMV block must hold one gate group and its up group");
 
 // Write the block's 64 finished column sums (held by threads 0..63). Must be
-// reached by the whole block. SWIGLU: columns 0..31 are gate, 32..63 the
+// reached by the whole block. GEMV_SWIGLU: columns 0..31 are gate, 32..63 the
 // matching up; write silu(g) * u for 32 outputs. g and u are rounded to FP16
 // first and the math matches silu_mul_kernel, so the result is the same as
 // two plain GEMVs followed by launch_silu_mul given the same sums.
-template <bool SWIGLU>
+// GEMV_RESIDUAL: the sum is rounded to FP16, then added to y like residual_add_kernel.
+template <int EPI>
 __device__ __forceinline__ void gemv_store(half* __restrict__ y, int n0, int N, float v) {
     const int tid = threadIdx.x;
-    if constexpr (!SWIGLU) {
+    if constexpr (EPI == GEMV_PLAIN) {
         if (tid < GEMV_COLS && n0 + tid < N) y[n0 + tid] = __float2half(v);
+    } else if constexpr (EPI == GEMV_RESIDUAL) {
+        if (tid < GEMV_COLS && n0 + tid < N)
+            y[n0 + tid] = __float2half(__half2float(y[n0 + tid]) + __half2float(__float2half(v)));
     } else {
         __shared__ float fin[GEMV_COLS];
         if (tid < GEMV_COLS) fin[tid] = __half2float(__float2half(v));
@@ -449,10 +463,11 @@ __device__ __forceinline__ void gemv_store(half* __restrict__ y, int n0, int N, 
     }
 }
 
-template <bool SWIGLU>
+template <int EPI, bool NORM>
 __global__ void __launch_bounds__(GEMV_THREADS)
 gemv_kernel(half* __restrict__ y, const half* __restrict__ x,
-            const half* __restrict__ W, int N, int K, int chunk) {
+            const half* __restrict__ W, int N, int K, int chunk,
+            const half* __restrict__ norm_w, float eps) {
     const int tid  = threadIdx.x;
     const int lane = tid & 31, warp = tid >> 5;
     const int rg   = warp * 4 + (lane >> 3);         // 0..31
@@ -462,12 +477,30 @@ gemv_kernel(half* __restrict__ y, const half* __restrict__ x,
     const int k0   = blockIdx.y * chunk;
     const int k1   = min(K, k0 + chunk);
 
+    __shared__ half xs[NORM ? GEMV_NORM_MAX_K : 1];
+    if constexpr (NORM) {
+        // Same per-thread order and reduction as rmsnorm_kernel with 256 threads
+        float ss = 0.0f;
+        for (int i = tid; i < K; i += GEMV_THREADS) {
+            float v = __half2float(x[i]);
+            ss += v * v;
+        }
+        ss = block_reduce_sum(ss);
+        __shared__ float s_rms_inv;
+        if (tid == 0) s_rms_inv = rsqrtf(ss / (float)K + eps);
+        __syncthreads();
+        float rms_inv = s_rms_inv;
+        for (int i = tid; i < K; i += GEMV_THREADS)
+            xs[i] = __float2half(__half2float(x[i]) * rms_inv * __half2float(norm_w[i]));
+        __syncthreads();
+    }
+
     float acc[8] = {};
     if (col < N) {
         #pragma unroll 4
         for (int k = k0 + rg; k < k1; k += GEMV_ROWS) {
             uint4 w = __ldg(reinterpret_cast<const uint4*>(W + (size_t)k * N + col));
-            float xk = __half2float(x[k]);
+            float xk = __half2float(NORM ? xs[k] : x[k]);
             const half2* w2 = reinterpret_cast<const half2*>(&w);
             #pragma unroll
             for (int j = 0; j < 4; j++) {
@@ -492,7 +525,7 @@ gemv_kernel(half* __restrict__ y, const half* __restrict__ x,
 
     const int n = n0 + tid;
     if (gridDim.y == 1) {
-        gemv_store<SWIGLU>(y, n0, N, sum);
+        gemv_store<EPI>(y, n0, N, sum);
         return;
     }
 
@@ -516,13 +549,15 @@ gemv_kernel(half* __restrict__ y, const half* __restrict__ x,
             total += __ldcg(&g_gemv_ws[s * cols_in_grid + n]);  // bypass L1: other SMs wrote these
     }
     if (tid == 0) g_gemv_count[blockIdx.x] = 0;  // ready for the next launch
-    gemv_store<SWIGLU>(y, n0, N, total);
+    gemv_store<EPI>(y, n0, N, total);
 }
 
 bool gemv_supported(int N) { return N % 8 == 0; }
+bool gemv_norm_supported(int K) { return K <= GEMV_NORM_MAX_K; }
 
-template <bool SWIGLU>
-static void launch_gemv_impl(half* y, const half* x, const half* W, int N, int K) {
+template <int EPI>
+static void launch_gemv_impl(half* y, const half* x, const half* W, int N, int K,
+                             const half* norm_w, float eps) {
     static int target_blocks = 0;
     if (!target_blocks) {
         int dev = 0, sms = 0;
@@ -542,14 +577,25 @@ static void launch_gemv_impl(half* y, const half* x, const half* W, int N, int K
     int chunk = cdiv(cdiv(K, split), GEMV_ROWS) * GEMV_ROWS;
     split = cdiv(K, chunk);
     dim3 grid(col_blocks, split);
-    gemv_kernel<SWIGLU><<<grid, GEMV_THREADS>>>(y, x, W, N, K, chunk);
+    if (norm_w) {
+        if (!gemv_norm_supported(K)) { fprintf(stderr, "gemv: NORM needs K <= %d\n", GEMV_NORM_MAX_K); exit(1); }
+        gemv_kernel<EPI, true><<<grid, GEMV_THREADS>>>(y, x, W, N, K, chunk, norm_w, eps);
+    } else {
+        gemv_kernel<EPI, false><<<grid, GEMV_THREADS>>>(y, x, W, N, K, chunk, nullptr, 0.0f);
+    }
 }
 
-void launch_gemv(half* y, const half* x, const half* W, int N, int K) {
-    launch_gemv_impl<false>(y, x, W, N, K);
+void launch_gemv(half* y, const half* x, const half* W, int N, int K,
+                 const half* norm_w, float eps) {
+    launch_gemv_impl<GEMV_PLAIN>(y, x, W, N, K, norm_w, eps);
 }
 
-void launch_gemv_swiglu(half* out, const half* x, const half* W_gate_up, int I, int K) {
+void launch_gemv_residual(half* y, const half* x, const half* W, int N, int K) {
+    launch_gemv_impl<GEMV_RESIDUAL>(y, x, W, N, K, nullptr, 0.0f);
+}
+
+void launch_gemv_swiglu(half* out, const half* x, const half* W_gate_up, int I, int K,
+                        const half* norm_w, float eps) {
     // 2*I columns, a multiple of 64: every block is a full gate group + up group
-    launch_gemv_impl<true>(out, x, W_gate_up, 2 * I, K);
+    launch_gemv_impl<GEMV_SWIGLU>(out, x, W_gate_up, 2 * I, K, norm_w, eps);
 }

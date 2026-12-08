@@ -1040,6 +1040,96 @@ bool test_gemv() {
     return true;
 }
 
+// The decode fusions must reproduce the unfused kernel sequence bit for bit:
+// RMSNorm in the GEMV prologue (plain and SwiGLU) vs launch_rmsnorm + GEMV,
+// and the residual epilogue vs GEMV + launch_residual_add.
+bool test_gemv_fused() {
+    printf("Testing fused RMSNorm / residual GEMV... ");
+
+    // {N, K}: the qkv, gate|up, LM-head-like and o / down shapes, split-K and not
+    const int norm_shapes[][2] = { {3072, 2048}, {16384, 2048}, {32064, 2048}, {520, 1000} };
+    const int res_shapes[][2]  = { {2048, 2048}, {2048, 8192}, {520, 1000}, {32064, 64} };
+    const float eps = 1e-5f;
+
+    auto fill = [](int n, int a, int b, float scale) {
+        std::vector<float> v(n);
+        for (int i = 0; i < n; i++) v[i] = ((int)(((long long)i * a + b) % 200) - 100) * scale;
+        return to_half(v);
+    };
+    auto same = [](const half* d_a, const half* d_b, int n) {
+        std::vector<half> a(n), b(n);
+        CUDA_CHECK(cudaMemcpy(a.data(), d_a, n * sizeof(half), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(b.data(), d_b, n * sizeof(half), cudaMemcpyDeviceToHost));
+        for (int i = 0; i < n; i++)
+            if (memcmp(&a[i], &b[i], sizeof(half)) != 0) {
+                fprintf(stderr, "  differs at %d: %f vs %f\n", i, __half2float(a[i]), __half2float(b[i]));
+                return false;
+            }
+        return true;
+    };
+
+    for (const auto& sh : norm_shapes) {
+        const int N = sh[0], K = sh[1];
+        auto x = fill(K, 7, 3, 0.02f), w = fill(K, 3, 50, 0.01f), W = fill(K * N, 11, 5, 0.005f);
+        half *d_x, *d_w, *d_W, *d_xn, *d_ref, *d_got;
+        CUDA_CHECK(cudaMalloc(&d_x, K * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_w, K * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_W, (size_t)K * N * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_xn, K * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_ref, N * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_got, N * sizeof(half)));
+        CUDA_CHECK(cudaMemcpy(d_x, x.data(), K * sizeof(half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_w, w.data(), K * sizeof(half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_W, W.data(), (size_t)K * N * sizeof(half), cudaMemcpyHostToDevice));
+
+        launch_rmsnorm(d_xn, d_x, d_w, 1, K, eps);
+        launch_gemv(d_ref, d_xn, d_W, N, K);
+        CUDA_CHECK(cudaMemset(d_got, 0xff, N * sizeof(half)));
+        launch_gemv(d_got, d_x, d_W, N, K, d_w, eps);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        bool ok = same(d_ref, d_got, N);
+        if (!ok) fprintf(stderr, "  norm GEMV N=%d K=%d\n", N, K);
+
+        if (ok && N % (2 * GATE_UP_GROUP) == 0) {
+            launch_gemv_swiglu(d_ref, d_xn, d_W, N / 2, K);
+            CUDA_CHECK(cudaMemset(d_got, 0xff, N * sizeof(half)));
+            launch_gemv_swiglu(d_got, d_x, d_W, N / 2, K, d_w, eps);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            ok = same(d_ref, d_got, N / 2);
+            if (!ok) fprintf(stderr, "  norm SwiGLU GEMV I=%d K=%d\n", N / 2, K);
+        }
+        cudaFree(d_x); cudaFree(d_w); cudaFree(d_W); cudaFree(d_xn); cudaFree(d_ref); cudaFree(d_got);
+        TEST_ASSERT(ok, "fused RMSNorm GEMV differs from rmsnorm + GEMV");
+    }
+
+    for (const auto& sh : res_shapes) {
+        const int N = sh[0], K = sh[1];
+        auto x = fill(K, 7, 3, 0.005f), h = fill(N, 13, 1, 0.03f), W = fill(K * N, 11, 5, 0.005f);
+        half *d_x, *d_W, *d_y, *d_ref, *d_got;
+        CUDA_CHECK(cudaMalloc(&d_x, K * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_W, (size_t)K * N * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_y, N * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_ref, N * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_got, N * sizeof(half)));
+        CUDA_CHECK(cudaMemcpy(d_x, x.data(), K * sizeof(half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_W, W.data(), (size_t)K * N * sizeof(half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ref, h.data(), N * sizeof(half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_got, h.data(), N * sizeof(half), cudaMemcpyHostToDevice));
+
+        launch_gemv(d_y, d_x, d_W, N, K);
+        launch_residual_add(d_ref, d_ref, d_y, N);
+        launch_gemv_residual(d_got, d_x, d_W, N, K);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        bool ok = same(d_ref, d_got, N);
+        if (!ok) fprintf(stderr, "  residual GEMV N=%d K=%d\n", N, K);
+        cudaFree(d_x); cudaFree(d_W); cudaFree(d_y); cudaFree(d_ref); cudaFree(d_got);
+        TEST_ASSERT(ok, "residual GEMV differs from GEMV + residual_add");
+    }
+
+    printf("PASSED\n");
+    return true;
+}
+
 // Interleave two [K, I] matrices into [K, 2I]: a[0:G] b[0:G] a[G:2G] b[G:2G] ...
 static std::vector<half> interleave_gate_up(const std::vector<half>& a, const std::vector<half>& b,
                                             int K, int I) {
@@ -1548,6 +1638,7 @@ int main() {
     run(test_gemm_mma,        "GEMM mma.sync");
     run(test_gemv,            "Decode GEMV");
     run(test_gate_up_fused,   "Fused gate/up + SwiGLU");
+    run(test_gemv_fused,      "Fused RMSNorm / residual GEMV");
 
     // M5: Attention
     run(test_attention_naive, "Attention Naive");

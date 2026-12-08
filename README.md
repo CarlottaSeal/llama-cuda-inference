@@ -497,6 +497,55 @@ prompt differs from step 96 on. Generated text is otherwise identical to `c11e3c
 prompt. It is identical between graph and `LLAMA_NO_GRAPH=1` in every case above. 18/18 unit tests pass, and `compute-sanitizer`
 memcheck reports 0 errors (graph and eager).
 
+### Fused RMSNorm and residual adds
+
+A decode layer was 12 kernels. 4 of them did almost no work: two RMSNorms over one 2048-wide
+vector, launched as a single block each, and two residual adds of 2048 elements. In nsys the 33
+RMSNorm launches per step (2 per layer and the final one) took 139.5 µs together, ~4.2 µs each for
+a 4 KB read, and the residual adds 19.6 µs. Both now live inside the GEMVs next to them:
+
+- **RMSNorm in the GEMV prologue.** The QKV, gate/up and LM head GEMVs take the raw hidden state
+  and the norm weight. Every block first computes the RMSNorm of the whole vector into shared memory
+  (the 4 KB input sits in L2, so 2004 LM head blocks reading it cost little), then streams its weight
+  columns as before. The sum of squares uses the same per-thread order and block reduction as
+  `rmsnorm_kernel`, so the normalized vector is bit-identical.
+- **Residual add in the GEMV epilogue.** The o and down GEMVs write `hidden += x × W` directly.
+  With split-K the last block adds the partials, rounds to FP16, and then adds to `hidden`, which
+  rounds the same way as a GEMV followed by `residual_add_kernel`.
+- The final RMSNorm now runs only on the last token's row inside the LM head GEMV, in prefill too.
+  Prefill otherwise keeps the separate kernels.
+
+A unit test checks both fusions against the unfused sequence bit for bit, on split-K and
+non-split shapes.
+
+nsys, 1000-token run, median over steps 101–999 (after clocks ramp up):
+
+| | Before | After |
+|---|---|---|
+| kernels / step | 196 | **131** |
+| RMSNorm + residual kernels | 139.5 + 19.6 µs | — |
+| QKV GEMV | 269.2 µs | 294.2 µs |
+| gate/up GEMV | 1318.5 µs | 1337.8 µs |
+| LM head GEMV | 626.4 µs | 633.7 µs |
+| kernel time / step | 3490.8 µs | 3388.0 µs |
+| step span | 3645.8 µs | **3523.2 µs** |
+| idle / step | 155.0 µs (4.3%) | 135.2 µs (3.8%) |
+
+The fused GEMVs got ~56 µs per step slower in total, of the 159 µs removed. Most of it is the
+prologue, ~1–1.6 µs per launch (QKV +25, gate/up +19, LM head +7 µs per step): each block computes
+the norm before it starts loading weights. The 65 fewer graph nodes save another
+~20 µs of idle time.
+
+End to end, 1000 tokens from the 6-token prompt, 5 interleaved runs, 3 s idle before each:
+265.2–268.7 tok/s before, **274.4–278.2 tok/s** after (+3.7% on the means). Each run of the new
+build was faster than the base run just before it. Prefill of a 1806-token prompt is unchanged (72–74 ms).
+200 tokens after that prompt spread over 234–254 tok/s for both builds and shows no difference.
+
+Generated text is identical to `301ec9e` on both [Correctness](#correctness) prompts, on 200 and
+1000 tokens from the first one, and on 50 tokens after a 1996-token prompt. It is identical between
+graph and `LLAMA_NO_GRAPH=1` in every case. 19/19 unit tests pass, and `compute-sanitizer` memcheck
+reports 0 errors (graph, eager and the tests).
+
 ### Context length
 
 The tables above use a 6-token prompt, so attention barely shows up. With the generic flash
@@ -632,11 +681,12 @@ Done:
 - **Fused gate/up projection** (see [Fused gate/up projection](#fused-gategup-projection)): W_gate and W_up interleaved in 32-column groups; decode runs one GEMV with SwiGLU in its epilogue, prefill one wmma GEMM. +2.4% decode at 128 tokens, −12.6% prefill at 2002 tokens.
 - **CUDA Graph decode** (see [CUDA Graph decode](#cuda-graph-decode)): one captured step replayed per token, positions read on the device, argmax writes the next input token, host one step behind. Idle per step 550 → 168 µs; +10% decode at 128 tokens.
 - **Multi-block argmax** (see [Argmax](#argmax)): 64 blocks over the FP16 logits, last-block reduction, ties to the lower index. 69.7 → 2.5 µs per token; +1.5% decode at 1000 tokens.
+- **Fused RMSNorm and residual adds** (see [Fused RMSNorm and residual adds](#fused-rmsnorm-and-residual-adds)): RMSNorm in the prologue of the GEMV that consumes it, residual add in the epilogue of the GEMV that produces it, bit-identical. 196 → 131 kernels per decode step; +3.7% decode at 1000 tokens.
 - **Block-tiled mma.sync prefill GEMM** (see [Prefill GEMM](#prefill-gemm)): shared-memory tiles reused by 8 warps, 3-stage cp.async, swizzled `ldmatrix`, `mma.sync`. 13–15 → 70–78 TFLOPS; 2K-token prefill ~236 → ~55 ms.
 
 Not implemented yet, in the order the measurements suggest:
 
-1. **Decode kernel count** — with graphs, over 90% of a step is kernel time, and the GEMVs already run at ~91% of DRAM bandwidth. The idle time per step comes from gaps between the 196 graph nodes; fewer, larger kernels (e.g. fusing RMSNorm and residual adds into neighbouring kernels) would shrink it.
+1. **Decode kernel count** — a layer is now 8 kernels: QKV GEMV, QKV split, two RoPE launches (Q and K), decode attention, o, gate/up and down. A QKV GEMV block covers 64 columns, exactly one head with both halves of each rotate_half pair, so the split and RoPE could move into its epilogue (−48 kernels per step). The RMSNorm prologue also adds ~1–1.6 µs per fused GEMV; overlapping it with the first weight loads would win some of that back.
 
 2. **Prefill GEMM tail and epilogue** — the mma.sync GEMM is pipe-bound at 70–78 TFLOPS, but o and down run 1.83 waves, and the epilogue writes 4-byte half2 stores straight from the accumulators. Split-K or a 128×64 tile for N = 2048, and an shmem-staged 16-byte store, are the next things to try. `silu_mul_interleaved` (4.6%) could also fold into the gate/up GEMM's epilogue.
 
