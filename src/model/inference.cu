@@ -28,71 +28,88 @@
 
 // ============================================================
 //  Argmax kernel for greedy sampling
+//
+//  Reads the FP16 logits directly. Each block reduces a slice to one
+//  64-bit key (order-preserving value bits | ~index, so equal values
+//  go to the lower index, like torch.argmax); the last block to finish
+//  reduces the per-block keys and resets the counter for the next call.
 // ============================================================
+
+constexpr int ARGMAX_BLOCKS = 64;
+constexpr int ARGMAX_THREADS = 256;
+
+__device__ __forceinline__ unsigned long long argmax_key(float v, int i) {
+    unsigned u = __float_as_uint(v);
+    u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    return ((unsigned long long)u << 32) | (unsigned)~i;
+}
+
+__device__ __forceinline__ unsigned long long block_max_key(unsigned long long k) {
+    __shared__ unsigned long long s_warp[ARGMAX_THREADS / 32];
+    for (int o = 16; o > 0; o >>= 1) {
+        unsigned long long t = __shfl_down_sync(0xffffffff, k, o);
+        k = t > k ? t : k;
+    }
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) s_warp[warp] = k;
+    __syncthreads();
+    if (warp == 0) {
+        k = lane < ARGMAX_THREADS / 32 ? s_warp[lane] : 0;
+        for (int o = 16; o > 0; o >>= 1) {
+            unsigned long long t = __shfl_down_sync(0xffffffff, k, o);
+            k = t > k ? t : k;
+        }
+    }
+    return k;  // valid in thread 0
+}
 
 // With d_pos set (graph decode), the winner is written as the next token,
 // token_ids[*d_pos + 1] (when that is inside the buffer), and *d_pos advances,
 // so the next replay of the decode step consumes it. Otherwise into result[0].
-__global__ void argmax_kernel(const float* logits, int* result, int n,
-                              int* token_ids, int* d_pos, int max_seq) {
-    // Single block, find argmax
-    extern __shared__ char smem[];
-    float* s_max = (float*)smem;
-    int* s_idx = (int*)(s_max + blockDim.x);
-
-    int tid = threadIdx.x;
-    float local_max = -FLT_MAX;
-    int local_idx = 0;
-
-    for (int i = tid; i < n; i += blockDim.x) {
-        if (logits[i] > local_max) {
-            local_max = logits[i];
-            local_idx = i;
+__global__ void __launch_bounds__(ARGMAX_THREADS)
+argmax_kernel(const half* logits, int n, unsigned long long* partial, unsigned* counter,
+              int* result, int* token_ids, int* d_pos, int max_seq) {
+    unsigned long long best = 0;
+    int n8 = n / 8;
+    for (int v = blockIdx.x * blockDim.x + threadIdx.x; v < n8; v += gridDim.x * blockDim.x) {
+        uint4 raw = reinterpret_cast<const uint4*>(logits)[v];
+        const half* h = reinterpret_cast<const half*>(&raw);
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            unsigned long long k = argmax_key(__half2float(h[j]), v * 8 + j);
+            best = k > best ? k : best;
         }
     }
+    if (blockIdx.x == 0)
+        for (int i = n8 * 8 + threadIdx.x; i < n; i += blockDim.x) {
+            unsigned long long k = argmax_key(__half2float(logits[i]), i);
+            best = k > best ? k : best;
+        }
 
-    s_max[tid] = local_max;
-    s_idx[tid] = local_idx;
+    best = block_max_key(best);
+    __shared__ bool s_last;
+    if (threadIdx.x == 0) {
+        partial[blockIdx.x] = best;
+        __threadfence();
+        s_last = atomicAdd(counter, 1) == gridDim.x - 1;
+    }
     __syncthreads();
+    if (!s_last) return;
 
-    // Reduce within block
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) {
-            if (s_max[tid + s] > s_max[tid]) {
-                s_max[tid] = s_max[tid + s];
-                s_idx[tid] = s_idx[tid + s];
-            }
-        }
-        __syncthreads();
-    }
-
-    if (tid == 0) {
+    __threadfence();
+    best = threadIdx.x < gridDim.x ? ((volatile unsigned long long*)partial)[threadIdx.x] : 0;
+    best = block_max_key(best);
+    if (threadIdx.x == 0) {
+        *counter = 0;
+        int idx = (int)~(unsigned)best;
         if (d_pos) {
             int p = *d_pos;
-            if (p + 1 < max_seq) token_ids[p + 1] = s_idx[0];
+            if (p + 1 < max_seq) token_ids[p + 1] = idx;
             *d_pos = p + 1;
         } else {
-            result[0] = s_idx[0];
+            result[0] = idx;
         }
     }
-}
-
-// ============================================================
-//  Half-to-float and float-to-half conversion kernels
-//  For logits computation (FP32 accumulation)
-// ============================================================
-
-__global__ void half_to_float_kernel(float* out, const half* in, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        out[i] = __half2float(in[i]);
-    }
-}
-
-static void launch_half_to_float(float* out, const half* in, int n) {
-    int block = 256;
-    int grid = cdiv(n, block);
-    half_to_float_kernel<<<grid, block>>>(out, in, n);
 }
 
 // ============================================================
@@ -146,13 +163,6 @@ bool LlamaInference::init(int max_seq_len) {
         total += bytes;
     };
 
-    auto alloc_f = [&](float** ptr, size_t count, const char* name) {
-        size_t bytes = count * sizeof(float);
-        CUDA_CHECK(cudaMalloc(ptr, bytes));
-        CUDA_CHECK(cudaMemset(*ptr, 0, bytes));
-        total += bytes;
-    };
-
     auto alloc_i = [&](int** ptr, size_t count, const char* name) {
         size_t bytes = count * sizeof(int);
         CUDA_CHECK(cudaMalloc(ptr, bytes));
@@ -171,12 +181,14 @@ bool LlamaInference::init(int max_seq_len) {
 
     // Logits are only computed for the last token
     alloc(&buf_.logits_half, (size_t)C::vocab_size, "logits_half");
-    alloc_f(&buf_.logits, (size_t)C::vocab_size, "logits");
 
     // Token IDs, and the decode position / argmax slots
     alloc_i(&buf_.token_ids, max_seq_, "token_ids");
     alloc_i(&buf_.d_pos, 1, "d_pos");
     alloc_i(&buf_.d_argmax, 1, "d_argmax");
+    CUDA_CHECK(cudaMalloc(&buf_.d_argmax_partial, ARGMAX_BLOCKS * sizeof(unsigned long long)));
+    CUDA_CHECK(cudaMalloc(&buf_.d_argmax_count, sizeof(unsigned)));
+    CUDA_CHECK(cudaMemset(buf_.d_argmax_count, 0, sizeof(unsigned)));
 
     // KV Cache: per-layer K and V tensors
     for (int l = 0; l < C::num_layers; l++) {
@@ -204,10 +216,11 @@ void LlamaInference::cleanup() {
     free_ptr(buf_.gate_up);
     free_ptr(buf_.ffn_out);
     free_ptr(buf_.logits_half);
-    free_ptr(buf_.logits);
     free_ptr(buf_.token_ids);
     free_ptr(buf_.d_pos);
     free_ptr(buf_.d_argmax);
+    free_ptr(buf_.d_argmax_partial);
+    free_ptr(buf_.d_argmax_count);
 
     if (graph_exec_) { cudaGraphExecDestroy((cudaGraphExec_t)graph_exec_); graph_exec_ = nullptr; }
     graph_weights_ = nullptr;
@@ -377,27 +390,23 @@ void LlamaInference::forward_impl(const LlamaWeights& weights, int seq_len, int 
     // lm_head is stored as [hidden_size, vocab_size]
     half* last_hidden = buf_.hidden2 + (size_t)(seq_len - 1) * C::hidden_size;
 
-
     // GEMM: [1, hidden] × [hidden, vocab_size] → [1, vocab_size]
     gemm(buf_.logits_half, last_hidden, weights.lm_head, 1, C::vocab_size, C::hidden_size);
-
-    // Convert to float for sampling
-    launch_half_to_float(buf_.logits, buf_.logits_half, C::vocab_size);
 }
 
 // ============================================================
 //  Greedy sampling: argmax over logits
 // ============================================================
 
-static void launch_argmax(const float* logits, int* result, int* token_ids, int* d_pos, int max_seq) {
-    int block = 256;
-    size_t smem = block * (sizeof(float) + sizeof(int));
-    argmax_kernel<<<1, block, smem>>>(logits, result, LlamaConfig::vocab_size, token_ids, d_pos, max_seq);
+void LlamaInference::launch_argmax(int* result, int* token_ids, int* d_pos, int max_seq) {
+    argmax_kernel<<<ARGMAX_BLOCKS, ARGMAX_THREADS>>>(buf_.logits_half, LlamaConfig::vocab_size,
+                                                     buf_.d_argmax_partial, buf_.d_argmax_count,
+                                                     result, token_ids, d_pos, max_seq);
 }
 
 int LlamaInference::sample_greedy(int seq_len) {
     (void)seq_len;
-    launch_argmax(buf_.logits, buf_.d_argmax, nullptr, nullptr, 0);
+    launch_argmax(buf_.d_argmax, nullptr, nullptr, 0);
     int result;
     CUDA_CHECK(cudaMemcpy(&result, buf_.d_argmax, sizeof(int), cudaMemcpyDeviceToHost));
     return result;
@@ -427,7 +436,7 @@ bool LlamaInference::graph_decode_ready(const LlamaWeights& weights) {
     cudaGraph_t graph;
     CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
     forward_impl(weights, 1, 0, buf_.d_pos);
-    launch_argmax(buf_.logits, nullptr, buf_.token_ids, buf_.d_pos, max_seq_);
+    launch_argmax(nullptr, buf_.token_ids, buf_.d_pos, max_seq_);
     CUDA_CHECK(cudaStreamEndCapture(s, &graph));
     cudaGraphExec_t exec;
     CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));

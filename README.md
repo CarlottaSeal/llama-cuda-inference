@@ -462,6 +462,41 @@ Generated text is identical to `7b464af` on both [Correctness](#correctness) pro
 tokens (6-token prompt) and on the 2002-token prompt, which runs into `max_seq` = 2048. 17/17 unit
 tests pass, and `compute-sanitizer` memcheck reports 0 errors.
 
+### Argmax
+
+The argmax was one 256-thread block over all 128,256 logits, fed by a separate kernel that
+converted the FP16 LM head output to FP32. One block uses one SM, so the scan took ~70 µs, about 2%
+of a decode step. It now reads the FP16 logits directly with 64 blocks of 256 threads and 16-byte
+loads. Each block reduces its slice to a 64-bit key: the value's bits mapped so that unsigned
+order matches float order, in the high half, and `~index` in the low half. A single unsigned max
+then picks the largest value, and the lowest index among equal values. Each block writes its key,
+takes a ticket from an atomic counter, and the block that takes the last ticket reduces the 64 keys,
+writes the token and resets the counter. That keeps it one kernel inside the graph. The FP32
+conversion kernel and buffer are gone.
+
+nsys, 128-token run, median over 126 steps:
+
+| | Before | After |
+|---|---|---|
+| kernels / step | 197 | 196 |
+| argmax | 69.7 µs (+ 1.06 µs FP16→FP32) | **2.5 µs** |
+| kernel time / step | 3468.8 µs | 3398.9 µs |
+
+End to end, 1000 tokens from the 6-token prompt, 5 interleaved runs, 3 s idle before each:
+260.7–263.7 tok/s before, **264.0–268.9 tok/s** after (+1.5% on the means). Every "after" run was
+faster than the "before" run just ahead of it. Shorter runs were too noisy to show this: weight loading drops the
+GPU back to a 7 GHz memory clock, and decode spends its first stretch of steps ramping back up to
+14 GHz, so in one session 128-token runs spread over 217–255 tok/s.
+
+Ties are broken differently. The old reduction kept whichever of two equal values its thread layout
+reached first. The new one takes the lower index, like `torch.argmax`. After 96 tokens on
+`The capital of France is`, the FP16 logits of `,` (11) and ` with` (449) are exactly equal
+(22.359375). The old kernel picked ` with` and the new one picks `,`, so 200-token output from that
+prompt differs from step 96 on. Generated text is otherwise identical to `c11e3c7` on both
+[Correctness](#correctness) prompts, 96 tokens from the first one, and 50 tokens after a 1996-token
+prompt. It is identical between graph and `LLAMA_NO_GRAPH=1` in every case above. 18/18 unit tests pass, and `compute-sanitizer`
+memcheck reports 0 errors (graph and eager).
+
 ### Context length
 
 The tables above use a 6-token prompt, so attention barely shows up. With the generic flash
@@ -596,11 +631,12 @@ Done:
 - **Tensor Core prefill attention** (see [Tensor Core Prefill Attention](#tensor-core-prefill-attention)): FlashAttention-lite v5 ported with causal tile skip, GQA, query offset and strided KV. Prefill attention at 2002 tokens goes from 448 to 3.9 ms, and the 2K-token prefill from ~715 to ~275 ms.
 - **Fused gate/up projection** (see [Fused gate/up projection](#fused-gategup-projection)): W_gate and W_up interleaved in 32-column groups; decode runs one GEMV with SwiGLU in its epilogue, prefill one wmma GEMM. +2.4% decode at 128 tokens, −12.6% prefill at 2002 tokens.
 - **CUDA Graph decode** (see [CUDA Graph decode](#cuda-graph-decode)): one captured step replayed per token, positions read on the device, argmax writes the next input token, host one step behind. Idle per step 550 → 168 µs; +10% decode at 128 tokens.
+- **Multi-block argmax** (see [Argmax](#argmax)): 64 blocks over the FP16 logits, last-block reduction, ties to the lower index. 69.7 → 2.5 µs per token; +1.5% decode at 1000 tokens.
 - **Block-tiled mma.sync prefill GEMM** (see [Prefill GEMM](#prefill-gemm)): shared-memory tiles reused by 8 warps, 3-stage cp.async, swizzled `ldmatrix`, `mma.sync`. 13–15 → 70–78 TFLOPS; 2K-token prefill ~236 → ~55 ms.
 
 Not implemented yet, in the order the measurements suggest:
 
-1. **Decode kernel time** — with graphs, a step is 95% kernel time (3.41 ms). Argmax is one ~70 µs single-block launch per token; a multi-block argmax would cut most of that. The remaining ~168 µs idle per step comes from gaps between the 197 graph nodes; fewer, larger kernels (e.g. fusing RMSNorm and residual adds into neighbouring kernels) would shrink both.
+1. **Decode kernel count** — with graphs, over 90% of a step is kernel time, and the GEMVs already run at ~91% of DRAM bandwidth. The idle time per step comes from gaps between the 196 graph nodes; fewer, larger kernels (e.g. fusing RMSNorm and residual adds into neighbouring kernels) would shrink it.
 
 2. **Prefill GEMM tail and epilogue** — the mma.sync GEMM is pipe-bound at 70–78 TFLOPS, but o and down run 1.83 waves, and the epilogue writes 4-byte half2 stores straight from the accumulators. Split-K or a 128×64 tile for N = 2048, and an shmem-staged 16-byte store, are the next things to try. `silu_mul_interleaved` (4.6%) could also fold into the gate/up GEMM's epilogue.
 

@@ -19,7 +19,7 @@
 //    gate:       [max_seq, intermediate]    — FFN activation silu(gate)·up
 //    gate_up:    [max_seq, 2·intermediate]  — fused gate|up GEMM output (prefill only)
 //    ffn_out:    [max_seq, hidden_size]     — FFN down output
-//    logits:     [vocab_size]               — FP32 logits, last token
+//    logits_half:[vocab_size]               — FP16 logits, last token
 //
 //  KV Cache: [num_layers, 2, num_kv_heads, max_seq, head_dim]
 //    Stored in FP16. Key and Value are separate for each layer.
@@ -36,8 +36,7 @@ struct InferenceBuffers {
     half* gate;         // [max_seq, intermediate_size] — silu(gate)·up, input to down_proj
     half* gate_up;      // [max_seq, 2*intermediate_size], interleaved gate/up groups
     half* ffn_out;      // [max_seq, hidden_size]
-    half* logits_half;  // [vocab_size] — LM head GEMM output
-    float* logits;      // [vocab_size] — FP32, last token only
+    half* logits_half;  // [vocab_size] — LM head output, last token only
 
     // KV Cache
     // Layout: kv_cache[layer][0=K,1=V] points to [max_seq, num_kv_heads, head_dim]
@@ -50,6 +49,8 @@ struct InferenceBuffers {
     // Decode state on the GPU, so one captured decode step serves every position
     int* d_pos;         // [1] position of the token the next decode step consumes
     int* d_argmax;      // [1] sample_greedy result
+    unsigned long long* d_argmax_partial;  // per-block argmax keys
+    unsigned* d_argmax_count;              // blocks done; the last one resets it
 };
 
 class LlamaInference {
@@ -116,6 +117,8 @@ private:
 
     // Internal: GEMM dispatch (picks wmma or tiled based on config)
     void gemm(half* C, const half* A, const half* B, int M, int N, int K);
+
+    void launch_argmax(int* result, int* token_ids, int* d_pos, int max_seq);
 
     // Forward pass body. With d_pos set (decode, seq_len 1) every position-dependent
     // argument is read from the device, so the launches can be captured once.
