@@ -546,6 +546,50 @@ Generated text is identical to `301ec9e` on both [Correctness](#correctness) pro
 graph and `LLAMA_NO_GRAPH=1` in every case. 19/19 unit tests pass, and `compute-sanitizer` memcheck
 reports 0 errors (graph, eager and the tests).
 
+### QKV split and RoPE in the GEMV epilogue
+
+After the RMSNorm fusion a decode layer was 8 kernels. 3 of them only moved the QKV GEMV's
+output around: `qkv_split_kernel` copied Q to its buffer and K/V into the cache row, and two
+`rope_kernel` launches (Q heads, then K heads) rotated them in place. A QKV GEMV block owns 64
+consecutive columns, and `head_dim` is 64, so every block is exactly one Q, K or V head, and both
+halves of each rotate_half pair (i, i + 32) are in that block. The epilogue now does the rest:
+
+- The 64 sums are rounded to FP16 (what the `qkv` buffer held), then threads 0–31 rotate pair i
+  and write Q to `q` or K to the cache row at the position. V heads go straight to their cache row.
+- The position comes from `d_pos` in the graph and from `start_pos` in eager decode, as in the
+  kernels it replaces. The frequency function (`rope_freq`, Llama 3 scaling) moved to a header
+  shared by `rope_kernel` and the GEMV, so both compute the same angles.
+- With split-K (the QKV GEMV runs 48 × 6 blocks) only the last block per column range runs the
+  epilogue, as before.
+
+A unit test compares the fused GEMV with RMSNorm, GEMV, copy and RoPE bit for bit, at positions
+0, 5, 1500 and 2047, from the host position and from `d_pos`, and checks that no other cache row
+changes.
+
+nsys, 1000-token run, median over steps 101–999:
+
+| | Before | After |
+|---|---|---|
+| kernels / step | 131 | **83** |
+| QKV split + RoPE (Q) + RoPE (K) | 10.3 + 12.8 + 11.9 µs | — |
+| QKV GEMV | 294.3 µs | 293.8 µs |
+| kernel time / step | 3395.3 µs | 3354.1 µs |
+| step span | 3532.4 µs | **3473.3 µs** |
+| idle / step | 137.1 µs (3.9%) | 119.2 µs (3.4%) |
+
+The epilogue costs nothing measurable in the QKV GEMV. The 35 µs of removed kernels and 18 µs
+less idle time account for the shorter step.
+
+End to end, 1000 tokens from the 6-token prompt, 5 interleaved runs, 3 s idle before each:
+271.1–272.2 tok/s before, **275.4–276.7 tok/s** after (+1.6% on the means). Each run of the new
+build was faster than the base run just before it. Prefill is unchanged (it keeps the separate
+kernels). 200 tokens after a 1806-token prompt spread over 240–264 tok/s and are left out.
+
+Generated text is identical to `370b559` on both [Correctness](#correctness) prompts, on 200 and
+1000 tokens from the first one, and on 50 tokens after a 1996-token prompt. It is identical between
+graph and `LLAMA_NO_GRAPH=1` in every case. 20/20 unit tests pass, and `compute-sanitizer` memcheck
+reports 0 errors (graph, eager and the tests).
+
 ### Context length
 
 The tables above use a 6-token prompt, so attention barely shows up. With the generic flash
@@ -682,11 +726,12 @@ Done:
 - **CUDA Graph decode** (see [CUDA Graph decode](#cuda-graph-decode)): one captured step replayed per token, positions read on the device, argmax writes the next input token, host one step behind. Idle per step 550 → 168 µs; +10% decode at 128 tokens.
 - **Multi-block argmax** (see [Argmax](#argmax)): 64 blocks over the FP16 logits, last-block reduction, ties to the lower index. 69.7 → 2.5 µs per token; +1.5% decode at 1000 tokens.
 - **Fused RMSNorm and residual adds** (see [Fused RMSNorm and residual adds](#fused-rmsnorm-and-residual-adds)): RMSNorm in the prologue of the GEMV that consumes it, residual add in the epilogue of the GEMV that produces it, bit-identical. 196 → 131 kernels per decode step; +3.7% decode at 1000 tokens.
+- **QKV split and RoPE in the GEMV epilogue** (see [QKV split and RoPE in the GEMV epilogue](#qkv-split-and-rope-in-the-gemv-epilogue)): one 64-column GEMV block is one head, so it rotates Q/K itself and writes Q, K and V to their destinations, bit-identical. 131 → 83 kernels per decode step; +1.6% decode at 1000 tokens.
 - **Block-tiled mma.sync prefill GEMM** (see [Prefill GEMM](#prefill-gemm)): shared-memory tiles reused by 8 warps, 3-stage cp.async, swizzled `ldmatrix`, `mma.sync`. 13–15 → 70–78 TFLOPS; 2K-token prefill ~236 → ~55 ms.
 
 Not implemented yet, in the order the measurements suggest:
 
-1. **Decode kernel count** — a layer is now 8 kernels: QKV GEMV, QKV split, two RoPE launches (Q and K), decode attention, o, gate/up and down. A QKV GEMV block covers 64 columns, exactly one head with both halves of each rotate_half pair, so the split and RoPE could move into its epilogue (−48 kernels per step). The RMSNorm prologue also adds ~1–1.6 µs per fused GEMV; overlapping it with the first weight loads would win some of that back.
+1. **Decode step** — a layer is now 5 kernels (QKV, attention, o, gate/up, down), and a step is 83. Idle time is down to ~119 µs (3.4%). The GEMVs take ~3.12 ms of the 3.35 ms of kernel time for 2.47 GB of weights (~790 GB/s, 88% of spec). What is left on this path is small: the RMSNorm prologue (~1–1.6 µs per fused GEMV, ~50 µs per step) could overlap with the first weight loads, and the GEMVs could move a few percent closer to bandwidth.
 
 2. **Prefill GEMM tail and epilogue** — the mma.sync GEMM is pipe-bound at 70–78 TFLOPS, but o and down run 1.83 waves, and the epilogue writes 4-byte half2 stores straight from the accumulators. Split-K or a 128×64 tile for N = 2048, and an shmem-staged 16-byte store, are the next things to try. `silu_mul_interleaved` (4.6%) could also fold into the gate/up GEMM's epilogue.
 

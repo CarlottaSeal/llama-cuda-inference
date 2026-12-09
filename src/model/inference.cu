@@ -280,11 +280,13 @@ void LlamaInference::forward_impl(const LlamaWeights& weights, int seq_len, int 
 
     int kv_len = start_pos + seq_len;  // total KV length after this pass (host mode)
 
-    // Decode: RMSNorm runs inside the GEMV that consumes it, and the residual
-    // adds inside the GEMV that produces them
+    // Decode: RMSNorm runs inside the GEMV that consumes it, the residual adds
+    // inside the GEMV that produces them, and the QKV split and RoPE inside the
+    // QKV GEMV's epilogue
     const bool fused = seq_len == 1 && gemv_norm_supported(C::hidden_size) &&
                        gemv_supported(C::qkv_dim) && gemv_supported(2 * C::intermediate_size) &&
-                       gemv_supported(C::hidden_size);
+                       gemv_supported(C::hidden_size) &&
+                       gemv_qkv_rope_supported(C::q_dim, C::kv_dim, C::head_dim);
 
     // ---- Step 1: Embedding lookup ----
     // hidden[seq_len, hidden_size] = embedding_table[token_ids[start_pos:]]
@@ -298,31 +300,34 @@ void LlamaInference::forward_impl(const LlamaWeights& weights, int seq_len, int 
 
         // ========== Attention Block ==========
 
-        // 2a–b. RMSNorm(hidden), then the fused QKV projection
-        //       qkv[seq, q|k|v] = norm(hidden)[seq, hidden] × W_qkv
+        const RopeScaling rope_scaling{C::rope_factor, C::rope_low_freq_factor,
+                                       C::rope_high_freq_factor, C::rope_original_max_pos};
         if (fused) {
-            launch_gemv(buf_.qkv, buf_.hidden, layer.qkv_proj, C::qkv_dim, C::hidden_size,
-                        layer.attn_norm, C::rms_norm_eps);
+            // 2a–d. One GEMV: RMSNorm in its prologue; the split and RoPE in its
+            //       epilogue, Q → q, K/V → the cache rows at the position
+            QkvRopeArgs qa{buf_.q, buf_.kv_cache_k[l], buf_.kv_cache_v[l], d_pos, start_pos,
+                           C::q_dim, C::kv_dim, C::head_dim, C::rope_theta, rope_scaling};
+            launch_gemv_qkv_rope(buf_.hidden, layer.qkv_proj, C::hidden_size, qa,
+                                 layer.attn_norm, C::rms_norm_eps);
         } else {
+            // 2a–b. RMSNorm(hidden), then the fused QKV projection
+            //       qkv[seq, q|k|v] = norm(hidden)[seq, hidden] × W_qkv
             launch_rmsnorm(buf_.hidden2, buf_.hidden, layer.attn_norm,
                            seq_len, C::hidden_size, C::rms_norm_eps);
             gemm(buf_.qkv, buf_.hidden2, layer.qkv_proj, seq_len, C::qkv_dim, C::hidden_size);
+
+            // 2c. Split: Q → q buffer, K/V → KV cache rows [start_pos .. start_pos+seq_len)
+            //     (with d_pos the cache bases are passed and the row is found on the device)
+            const size_t row0 = d_pos ? 0 : (size_t)start_pos * C::kv_dim;
+            half* k_new = buf_.kv_cache_k[l] + row0;
+            half* v_new = buf_.kv_cache_v[l] + row0;
+            launch_qkv_split(buf_.q, k_new, v_new, buf_.qkv, seq_len, d_pos);
+
+            // 2d. RoPE on Q and on the new K rows (in place, K inside the cache)
+            launch_rope(buf_.q, k_new, seq_len,
+                        C::num_q_heads, C::num_kv_heads, C::head_dim,
+                        start_pos, C::rope_theta, rope_scaling, d_pos);
         }
-
-        // 2c. Split: Q → q buffer, K/V → KV cache rows [start_pos .. start_pos+seq_len)
-        //     (with d_pos the cache bases are passed and the row is found on the device)
-        const size_t row0 = d_pos ? 0 : (size_t)start_pos * C::kv_dim;
-        half* k_new = buf_.kv_cache_k[l] + row0;
-        half* v_new = buf_.kv_cache_v[l] + row0;
-        launch_qkv_split(buf_.q, k_new, v_new, buf_.qkv, seq_len, d_pos);
-
-        // 2d. RoPE on Q and on the new K rows (in place, K inside the cache)
-        launch_rope(buf_.q, k_new, seq_len,
-                    C::num_q_heads, C::num_kv_heads, C::head_dim,
-                    start_pos, C::rope_theta,
-                    RopeScaling{C::rope_factor, C::rope_low_freq_factor,
-                                C::rope_high_freq_factor, C::rope_original_max_pos},
-                    d_pos);
 
         // 2h. Attention: Q against full KV cache [0..kv_len)
         float scale = 1.0f / sqrtf((float)C::head_dim);

@@ -1,5 +1,6 @@
 #include "kernels/kernels.cuh"
 #include "utils/cuda_utils.cuh"
+#include "kernels/rope_freq.cuh"
 
 // ============================================================
 //  GEMM: C[M,N] = A[M,K] × B[K,N]
@@ -421,6 +422,10 @@ void launch_gemm_mma(half* C, const half* A, const half* B, int M, int N, int K)
 //      with the same summation order as rmsnorm_kernel, so the
 //      normalized vector is bit-identical to the unfused one.
 //    GEMV_RESIDUAL: y += x × W, rounded like residual_add_kernel.
+//    GEMV_QKV_ROPE: a 64-column block is one Q, K or V head, so it
+//      holds both halves of every rotate_half pair. It rotates Q and
+//      K heads like rope_kernel and writes Q to q and K/V to the
+//      cache rows at the position, replacing the QKV split and RoPE.
 // ============================================================
 
 constexpr int GEMV_COLS    = 64;                 // columns per block
@@ -429,7 +434,7 @@ constexpr int GEMV_ROWS    = GEMV_THREADS / 8;   // rows per block step (32)
 constexpr int GEMV_MAX_PARTIAL_BLOCKS = 1024;    // cap on split * col_blocks when split > 1
 constexpr int GEMV_NORM_MAX_K = 2048;            // NORM keeps the whole normalized x in shmem
 
-enum { GEMV_PLAIN, GEMV_SWIGLU, GEMV_RESIDUAL };
+enum { GEMV_PLAIN, GEMV_SWIGLU, GEMV_RESIDUAL, GEMV_QKV_ROPE };
 
 __device__ float    g_gemv_ws[GEMV_MAX_PARTIAL_BLOCKS * GEMV_COLS];
 __device__ unsigned g_gemv_count[GEMV_MAX_PARTIAL_BLOCKS];
@@ -443,9 +448,31 @@ static_assert(GEMV_COLS == 2 * GATE_UP_GROUP, "a GEMV block must hold one gate g
 // two plain GEMVs followed by launch_silu_mul given the same sums.
 // GEMV_RESIDUAL: the sum is rounded to FP16, then added to y like residual_add_kernel.
 template <int EPI>
-__device__ __forceinline__ void gemv_store(half* __restrict__ y, int n0, int N, float v) {
+__device__ __forceinline__ void gemv_store(half* __restrict__ y, int n0, int N, float v,
+                                           const QkvRopeArgs& qa) {
     const int tid = threadIdx.x;
-    if constexpr (EPI == GEMV_PLAIN) {
+    if constexpr (EPI == GEMV_QKV_ROPE) {
+        // Values rounded to FP16 as the qkv buffer held them, then rotated as rope_kernel does
+        __shared__ float fin[GEMV_COLS];
+        if (tid < GEMV_COLS) fin[tid] = __half2float(__float2half(v));
+        __syncthreads();
+        const int pos = qa.d_pos ? *qa.d_pos : qa.start_pos;
+        const size_t row = (size_t)pos * qa.kv_dim;
+        if (n0 >= qa.q_dim + qa.kv_dim) {
+            if (tid < GEMV_COLS) qa.v_cache[row + (n0 - qa.q_dim - qa.kv_dim) + tid] = __float2half(fin[tid]);
+        } else if (tid < GEMV_COLS / 2) {
+            float freq = rope_freq(tid, qa.head_dim, qa.theta, qa.scaling);
+            float angle = (float)pos * freq;
+            float cos_a = cosf(angle);
+            float sin_a = sinf(angle);
+            float x0 = fin[tid], x1 = fin[tid + GEMV_COLS / 2];
+            float out0 = x0 * cos_a - x1 * sin_a;
+            float out1 = x0 * sin_a + x1 * cos_a;
+            half* dst = n0 < qa.q_dim ? qa.q + n0 : qa.k_cache + row + (n0 - qa.q_dim);
+            dst[tid]                 = __float2half(out0);
+            dst[tid + GEMV_COLS / 2] = __float2half(out1);
+        }
+    } else if constexpr (EPI == GEMV_PLAIN) {
         if (tid < GEMV_COLS && n0 + tid < N) y[n0 + tid] = __float2half(v);
     } else if constexpr (EPI == GEMV_RESIDUAL) {
         if (tid < GEMV_COLS && n0 + tid < N)
@@ -467,7 +494,7 @@ template <int EPI, bool NORM>
 __global__ void __launch_bounds__(GEMV_THREADS)
 gemv_kernel(half* __restrict__ y, const half* __restrict__ x,
             const half* __restrict__ W, int N, int K, int chunk,
-            const half* __restrict__ norm_w, float eps) {
+            const half* __restrict__ norm_w, float eps, QkvRopeArgs qa) {
     const int tid  = threadIdx.x;
     const int lane = tid & 31, warp = tid >> 5;
     const int rg   = warp * 4 + (lane >> 3);         // 0..31
@@ -525,7 +552,7 @@ gemv_kernel(half* __restrict__ y, const half* __restrict__ x,
 
     const int n = n0 + tid;
     if (gridDim.y == 1) {
-        gemv_store<EPI>(y, n0, N, sum);
+        gemv_store<EPI>(y, n0, N, sum, qa);
         return;
     }
 
@@ -549,7 +576,7 @@ gemv_kernel(half* __restrict__ y, const half* __restrict__ x,
             total += __ldcg(&g_gemv_ws[s * cols_in_grid + n]);  // bypass L1: other SMs wrote these
     }
     if (tid == 0) g_gemv_count[blockIdx.x] = 0;  // ready for the next launch
-    gemv_store<EPI>(y, n0, N, total);
+    gemv_store<EPI>(y, n0, N, total, qa);
 }
 
 bool gemv_supported(int N) { return N % 8 == 0; }
@@ -557,7 +584,7 @@ bool gemv_norm_supported(int K) { return K <= GEMV_NORM_MAX_K; }
 
 template <int EPI>
 static void launch_gemv_impl(half* y, const half* x, const half* W, int N, int K,
-                             const half* norm_w, float eps) {
+                             const half* norm_w, float eps, const QkvRopeArgs& qa = {}) {
     static int target_blocks = 0;
     if (!target_blocks) {
         int dev = 0, sms = 0;
@@ -579,9 +606,9 @@ static void launch_gemv_impl(half* y, const half* x, const half* W, int N, int K
     dim3 grid(col_blocks, split);
     if (norm_w) {
         if (!gemv_norm_supported(K)) { fprintf(stderr, "gemv: NORM needs K <= %d\n", GEMV_NORM_MAX_K); exit(1); }
-        gemv_kernel<EPI, true><<<grid, GEMV_THREADS>>>(y, x, W, N, K, chunk, norm_w, eps);
+        gemv_kernel<EPI, true><<<grid, GEMV_THREADS>>>(y, x, W, N, K, chunk, norm_w, eps, qa);
     } else {
-        gemv_kernel<EPI, false><<<grid, GEMV_THREADS>>>(y, x, W, N, K, chunk, nullptr, 0.0f);
+        gemv_kernel<EPI, false><<<grid, GEMV_THREADS>>>(y, x, W, N, K, chunk, nullptr, 0.0f, qa);
     }
 }
 
@@ -592,6 +619,15 @@ void launch_gemv(half* y, const half* x, const half* W, int N, int K,
 
 void launch_gemv_residual(half* y, const half* x, const half* W, int N, int K) {
     launch_gemv_impl<GEMV_RESIDUAL>(y, x, W, N, K, nullptr, 0.0f);
+}
+
+bool gemv_qkv_rope_supported(int q_dim, int kv_dim, int head_dim) {
+    return head_dim == GEMV_COLS && q_dim % GEMV_COLS == 0 && kv_dim % GEMV_COLS == 0;
+}
+
+void launch_gemv_qkv_rope(const half* x, const half* W_qkv, int K, const QkvRopeArgs& a,
+                          const half* norm_w, float eps) {
+    launch_gemv_impl<GEMV_QKV_ROPE>(nullptr, x, W_qkv, a.q_dim + 2 * a.kv_dim, K, norm_w, eps, a);
 }
 
 void launch_gemv_swiglu(half* out, const half* x, const half* W_gate_up, int I, int K,

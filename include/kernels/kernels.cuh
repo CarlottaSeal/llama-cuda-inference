@@ -49,6 +49,24 @@ void launch_gemv(half* y, const half* x, const half* W, int N, int K,
 // y[N] += x[K] × W[K,N], rounded like a GEMV followed by launch_residual_add.
 void launch_gemv_residual(half* y, const half* x, const half* W, int N, int K);
 
+// Decode QKV projection with the split and RoPE in the epilogue: one GEMV over
+// W_qkv [K, q_dim + 2·kv_dim], then Q (rotated) → q, K (rotated) → k_cache row pos,
+// V → v_cache row pos, with pos = *d_pos if set, else start_pos. Same result as
+// launch_gemv into qkv, the QKV split and launch_rope. Needs head_dim == 64.
+struct QkvRopeArgs {
+    half* q;
+    half* k_cache;      // [max_seq, kv_dim]
+    half* v_cache;      // [max_seq, kv_dim]
+    const int* d_pos;
+    int start_pos;
+    int q_dim, kv_dim, head_dim;
+    float theta;
+    RopeScaling scaling;
+};
+bool gemv_qkv_rope_supported(int q_dim, int kv_dim, int head_dim);
+void launch_gemv_qkv_rope(const half* x, const half* W_qkv, int K, const QkvRopeArgs& a,
+                          const half* norm_w = nullptr, float eps = 0.0f);
+
 // Fused gate/up: W_gate_up is [K, 2*I] with gate and up columns interleaved in
 // groups of GATE_UP_GROUP: g[0:32] u[0:32] g[32:64] u[32:64] ... One GEMV block
 // (64 columns) then holds matching gate and up outputs.

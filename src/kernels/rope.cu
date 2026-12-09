@@ -1,5 +1,6 @@
 #include "kernels/kernels.cuh"
 #include "utils/cuda_utils.cuh"
+#include "kernels/rope_freq.cuh"
 #include <cmath>
 
 // ============================================================
@@ -35,17 +36,6 @@
 //             During decode:  start_pos=past_kv_len, pos = start_pos + token_index
 // ============================================================
 
-__device__ float llama3_scaled_freq(float freq, RopeScaling s) {
-    float wavelen = 2.0f * 3.14159265358979f / freq;
-    float low_wavelen  = s.original_max_pos / s.low_freq_factor;
-    float high_wavelen = s.original_max_pos / s.high_freq_factor;
-    if (wavelen < high_wavelen) return freq;
-    if (wavelen > low_wavelen)  return freq / s.factor;
-    float smooth = (s.original_max_pos / wavelen - s.low_freq_factor)
-                 / (s.high_freq_factor - s.low_freq_factor);
-    return (1.0f - smooth) * freq / s.factor + smooth * freq;
-}
-
 __global__ void rope_kernel(
     half* x,           // [seq_len, num_heads, head_dim], modified in-place
     int   seq_len,
@@ -69,8 +59,7 @@ __global__ void rope_kernel(
 
     // Compute rotation angle
     // freq = 1 / theta^(2*pair / head_dim)
-    float freq = 1.0f / powf(theta, (2.0f * pair) / (float)head_dim);
-    freq = llama3_scaled_freq(freq, scaling);
+    float freq = rope_freq(pair, head_dim, theta, scaling);
     float angle = (float)pos * freq;
     float cos_a = cosf(angle);
     float sin_a = sinf(angle);

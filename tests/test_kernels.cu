@@ -1130,6 +1130,86 @@ bool test_gemv_fused() {
     return true;
 }
 
+// Fused QKV GEMV (RMSNorm prologue, split + RoPE epilogue) against the unfused
+// sequence: RMSNorm, GEMV into qkv, copy Q/K/V out (what the split does), RoPE.
+// Checks q, the K and V cache rows at the position bit for bit, and that no
+// other cache row is touched. Host position and device position both.
+bool test_gemv_qkv_rope() {
+    printf("Testing fused QKV + RoPE GEMV... ");
+    const int K = 2048, H = 64, QD = 2048, KVD = 512, N = QD + 2 * KVD, MAXS = 2048;
+    const float eps = 1e-5f, theta = 500000.0f;
+    const RopeScaling sc{32.0f, 1.0f, 4.0f, 8192};
+    TEST_ASSERT(gemv_qkv_rope_supported(QD, KVD, H), "shape not supported");
+
+    auto fill = [](size_t n, int a, int b, float scale) {
+        std::vector<float> v(n);
+        for (size_t i = 0; i < n; i++) v[i] = ((int)((i * a + b) % 200) - 100) * scale;
+        return to_half(v);
+    };
+    auto x = fill(K, 7, 3, 0.02f), w = fill(K, 3, 50, 0.01f), W = fill((size_t)K * N, 11, 5, 0.005f);
+    auto cache0 = fill((size_t)MAXS * KVD, 17, 9, 0.01f);
+    const size_t cache_bytes = (size_t)MAXS * KVD * sizeof(half);
+
+    half *d_x, *d_w, *d_W, *d_xn, *d_qkv, *d_q_ref, *d_k_ref, *d_v_ref, *d_q, *d_k, *d_v;
+    int* d_pos;
+    CUDA_CHECK(cudaMalloc(&d_x, K * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_w, K * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_W, (size_t)K * N * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_xn, K * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_qkv, N * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_q_ref, QD * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_q, QD * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_k_ref, cache_bytes));
+    CUDA_CHECK(cudaMalloc(&d_v_ref, cache_bytes));
+    CUDA_CHECK(cudaMalloc(&d_k, cache_bytes));
+    CUDA_CHECK(cudaMalloc(&d_v, cache_bytes));
+    CUDA_CHECK(cudaMalloc(&d_pos, sizeof(int)));
+    CUDA_CHECK(cudaMemcpy(d_x, x.data(), K * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w, w.data(), K * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_W, W.data(), (size_t)K * N * sizeof(half), cudaMemcpyHostToDevice));
+
+    bool ok = true;
+    for (int pos : {0, 5, 1500, MAXS - 1}) {
+        for (int dev = 0; dev < 2 && ok; dev++) {
+            for (half* c : {d_k_ref, d_v_ref, d_k, d_v})
+                CUDA_CHECK(cudaMemcpy(c, cache0.data(), cache_bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_pos, &pos, sizeof(int), cudaMemcpyHostToDevice));
+
+            launch_rmsnorm(d_xn, d_x, d_w, 1, K, eps);
+            launch_gemv(d_qkv, d_xn, d_W, N, K);
+            CUDA_CHECK(cudaMemcpy(d_q_ref, d_qkv, QD * sizeof(half), cudaMemcpyDeviceToDevice));
+            CUDA_CHECK(cudaMemcpy(d_k_ref + (size_t)pos * KVD, d_qkv + QD, KVD * sizeof(half), cudaMemcpyDeviceToDevice));
+            CUDA_CHECK(cudaMemcpy(d_v_ref + (size_t)pos * KVD, d_qkv + QD + KVD, KVD * sizeof(half), cudaMemcpyDeviceToDevice));
+            launch_rope(d_q_ref, d_k_ref + (size_t)pos * KVD, 1, QD / H, KVD / H, H, pos, theta, sc);
+
+            CUDA_CHECK(cudaMemset(d_q, 0xff, QD * sizeof(half)));
+            QkvRopeArgs qa{d_q, d_k, d_v, dev ? d_pos : nullptr, dev ? -1 : pos, QD, KVD, H, theta, sc};
+            launch_gemv_qkv_rope(d_x, d_W, K, qa, d_w, eps);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<half> a(MAXS * KVD), b(MAXS * KVD);
+            auto cmp = [&](const half* d_a, const half* d_b, size_t n, const char* what) {
+                CUDA_CHECK(cudaMemcpy(a.data(), d_a, n * sizeof(half), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(b.data(), d_b, n * sizeof(half), cudaMemcpyDeviceToHost));
+                for (size_t i = 0; i < n; i++)
+                    if (memcmp(&a[i], &b[i], sizeof(half)) != 0) {
+                        fprintf(stderr, "  %s differs at %zu (pos %d, %s): %f vs %f\n", what, i, pos,
+                                dev ? "d_pos" : "host pos", __half2float(a[i]), __half2float(b[i]));
+                        return false;
+                    }
+                return true;
+            };
+            ok = cmp(d_q_ref, d_q, QD, "q") && cmp(d_k_ref, d_k, (size_t)MAXS * KVD, "k cache") &&
+                 cmp(d_v_ref, d_v, (size_t)MAXS * KVD, "v cache");
+        }
+    }
+    for (half* p : {d_x, d_w, d_W, d_xn, d_qkv, d_q_ref, d_k_ref, d_v_ref, d_q, d_k, d_v}) cudaFree(p);
+    cudaFree(d_pos);
+    TEST_ASSERT(ok, "fused QKV + RoPE GEMV differs from GEMV + split + RoPE");
+    printf("PASSED\n");
+    return true;
+}
+
 // Interleave two [K, I] matrices into [K, 2I]: a[0:G] b[0:G] a[G:2G] b[G:2G] ...
 static std::vector<half> interleave_gate_up(const std::vector<half>& a, const std::vector<half>& b,
                                             int K, int I) {
@@ -1639,6 +1719,7 @@ int main() {
     run(test_gemv,            "Decode GEMV");
     run(test_gate_up_fused,   "Fused gate/up + SwiGLU");
     run(test_gemv_fused,      "Fused RMSNorm / residual GEMV");
+    run(test_gemv_qkv_rope,   "Fused QKV + RoPE GEMV");
 
     // M5: Attention
     run(test_attention_naive, "Attention Naive");
