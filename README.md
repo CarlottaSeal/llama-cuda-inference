@@ -18,8 +18,9 @@ transposing weights at load time brought it to ~51, a dedicated M=1 GEMV to ~200
 Q/K/V into one projection added ~6%, fusing gate/up another ~2%, and replaying each decode step
 from a CUDA Graph ~10% (~273 tok/s at 128 tokens). Folding the argmax, RMSNorm, residual adds,
 QKV split and RoPE into fewer kernels (197 → 83 per step) added another ~7% (~276 tok/s over
-1000 tokens). The large decode projections stream weights at 92–95% of
-DRAM bandwidth. Prefill attention runs on Tensor Cores (a port of the author's FlashAttention-lite
+1000 tokens), and a parallel split merge in decode attention ~3% more (~283 tok/s). The large
+decode projections stream weights at 92–95% of DRAM bandwidth. Prefill attention runs on Tensor
+Cores (a port of the author's FlashAttention-lite
 v5), and the projections use a block-tiled `mma.sync` GEMM at 70–78 TFLOPS, so a 2K-token prefill
 takes ~53 ms, down from ~715 ms; see [Performance](#performance).
 
@@ -145,6 +146,31 @@ store (m, l, O) per Q head; the last block of this KV head (atomic counter)
 ```
 
 At kv_len 2048 that is 64 splits × 8 KV heads = 512 single-warp blocks, against 32 before. The merge is in-kernel and in fixed split order, the same scheme as the GEMV's split-K: one launch, bit-identical across runs (unit-tested with kv_len from 1 to 3000).
+
+**Parallel merge.** At kv_len ~1900 the kernel took ~26 µs per layer, ~10% of a decode step, and
+ncu showed 137 GB/s (15% of DRAM) with ~5.5 active warps per SM: latency, not bandwidth. Timing
+it with the merge removed gave 7.6 µs, so ~18 µs was the last block reading the partials one
+split at a time, each load waiting on the one before, four heads in a row. Now the lanes load
+the (m, l) of all splits at once (two splits per lane) and take the max with a warp reduction,
+and the O partials are loaded 8 splits × 4 heads at a time before being summed. The sums still
+run in split order, and under graph replay only the splits that hold positions are read (the
+grid is sized for 2048, and the empty ones are weighted by 0 anyway).
+
+The first version of this was not bit-identical: in one of 20 test cases one output differed by
+one FP16 ulp. The old serial loop had compiled `o += x * w` to an FMA; in the batched loop the
+compiler did not contract it. With explicit `__fmaf_rn` the kernel output equals the old one bit
+for bit on all 20 cases (kv_len 7 to 2048, eager and graph), and generated text is identical to
+`902995e` for 200 tokens after the France prompt and after an 1807-token prompt, graph and eager.
+
+| | Before | After |
+|---|---|---|
+| decode attention, kv_len ~1900 (nsys median per layer) | 25.6 µs | **12.8 µs** |
+| decode attention, kv_len ≤ 156 | 7.9 µs | **5.4 µs** |
+| decode, 1000 tokens (3 interleaved runs) | 273.5–276.9 tok/s | **282.2–285.2 tok/s** |
+| decode, 200 tokens after 1807 (3 interleaved runs) | 244.0–253.5 tok/s | **251.5–277.6 tok/s** |
+
+Batching 16 splits instead of 8 measured the same. 21/21 unit tests pass; `compute-sanitizer`
+memcheck, racecheck and synccheck report 0 errors on a 40-token decode.
 
 ### Tensor Core Prefill Attention
 
@@ -928,12 +954,13 @@ Done:
 - **Prefill GEMM block order** (see [Prefill GEMM block order](#prefill-gemm-block-order)): row tiles of one column strip run together, so B is read from DRAM about once. gate/up 2.65 → 1.52 ms; 2K-token prefill ~78 → ~60 ms.
 - **Prefill GEMM epilogue** (see [Prefill GEMM epilogue](#prefill-gemm-epilogue)): tile staged in shared memory, 16-byte stores, residual add (o, down) and SwiGLU (gate/up) in the epilogue, bit-identical. 210 → 162 prefill kernels; 2K-token prefill ~58 → ~54 ms.
 - **Prefill GEMM tail** (see [Prefill GEMM tail (stream-K)](#prefill-gemm-tail-stream-k)): the tiles of a partial last wave are split along k over all slots, last-arriving block sums the parts in a fixed order. Prefill −16% at 1027 tokens, −12–13% at 134 and 514, −5% at 1996.
+- **Decode attention merge** (see [Split-KV Decode Attention](#split-kv-decode-attention)): the last block loads all split partials up front instead of one split at a time, same summation order, bit-identical. 25.6 → 12.8 µs per layer at kv_len ~1900; +3% decode at 1000 tokens.
 
 Not implemented yet, in the order the measurements suggest:
 
 1. **Decode step** — a layer is now 5 kernels (QKV, attention, o, gate/up, down), and a step is 83. Idle time is down to ~119 µs (3.4%). The GEMVs take ~3.12 ms of the 3.35 ms of kernel time for 2.47 GB of weights (~790 GB/s, 88% of spec). What is left on this path is small: the RMSNorm prologue (~1–1.6 µs per fused GEMV, ~50 µs per step) could overlap with the first weight loads, and the GEMVs could move a few percent closer to bandwidth.
 
-2. **KV Cache quantization** — Storing the KV cache in INT8/FP8 would halve its memory and allow longer sequences. Requires dequantize-on-the-fly in the attention kernel.
+2. **KV Cache quantization** — INT8/FP8 K/V would halve the cache and the bytes decode attention reads. Measured, the gain here is small: at kv_len ~1900 decode attention is ~12.8 µs per layer, ~5% of a step, and runs at ~300 GB/s, so it is not limited by bytes yet; the whole cache at 2048 positions is 64 MB. It would also end the token-for-token match with HF. Worth it with longer contexts or batching.
 
 3. **PagedAttention** — The current contiguous KV cache wastes memory on short sequences. Paged allocation (vLLM-style) enables efficient batching of variable-length sequences.
 

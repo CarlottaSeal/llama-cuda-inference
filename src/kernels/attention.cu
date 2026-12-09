@@ -335,7 +335,9 @@ __global__ void flash_attention_gqa_kernel(
 //  Splits are merged like the GEMV's split-K: each block stores its
 //  (m, l, unnormalized O) per Q head, the last block of a KV head
 //  (atomic counter) rescales and sums them in split order. One
-//  launch, deterministic.
+//  launch, deterministic. The merge issues its loads ahead (lanes
+//  over splits for m/l, 8 splits × 4 heads of O per batch): read
+//  one split at a time it was ~18 of the ~26 us at kv_len ~1900.
 // ============================================================
 
 constexpr int FD_D = 64;            // head_dim
@@ -343,6 +345,7 @@ constexpr int FD_G = 4;             // Q heads per KV head
 constexpr int FD_TILE = 32;         // KV positions per warp step
 constexpr int FD_MAX_SPLITS = 64;
 constexpr int FD_MAX_KV_HEADS = 8;
+static_assert(FD_MAX_SPLITS <= 64, "the merge gives each lane two splits");
 
 __device__ float    g_fd_o[FD_MAX_SPLITS * FD_MAX_KV_HEADS * FD_G * FD_D];
 __device__ float    g_fd_ml[FD_MAX_SPLITS * FD_MAX_KV_HEADS * FD_G * 2];
@@ -451,21 +454,51 @@ flash_decode_kernel(half* __restrict__ O, const half* __restrict__ Q,
     done = __shfl_sync(0xffffffffu, done, 0);
     if (done != (unsigned)nsplit - 1) return;
 
+    // Splits past kv_len (graph replay sizes the grid for the longest context) hold
+    // nothing and would be weighted by 0, so only the used ones are read. The loads
+    // are issued ahead, 8 splits × 4 heads at a time; the sums still run in split
+    // order, so the result is the same as a plain serial loop.
+    const int nused = min(nsplit, cdiv(kv_len, chunk));
+    float M[FD_G], wa[FD_G], wb[FD_G], la[FD_G], lb[FD_G];
+    #pragma unroll
+    for (int h = 0; h < FD_G; h++) {          // lane owns splits lane and lane + 32
+        const int qh = qh0 + h;
+        float ma = -FLT_MAX, mb = -FLT_MAX;
+        la[h] = lb[h] = 0.0f;
+        if (lane < nused)      { ma = __ldcg(&g_fd_ml[(lane * nqh + qh) * 2]);        la[h] = __ldcg(&g_fd_ml[(lane * nqh + qh) * 2 + 1]); }
+        if (lane + 32 < nused) { mb = __ldcg(&g_fd_ml[((lane + 32) * nqh + qh) * 2]); lb[h] = __ldcg(&g_fd_ml[((lane + 32) * nqh + qh) * 2 + 1]); }
+        M[h] = warp_reduce_max(fmaxf(ma, mb));
+        wa[h] = __expf(ma - M[h]);
+        wb[h] = __expf(mb - M[h]);
+    }
+    float L[FD_G] = {}, o0[FD_G] = {}, o1[FD_G] = {};
+    for (int sp0 = 0; sp0 < nused; sp0 += 8) {
+        float2 ov[8][FD_G];
+        #pragma unroll
+        for (int i = 0; i < 8; i++)
+            #pragma unroll
+            for (int h = 0; h < FD_G; h++)
+                ov[i][h] = sp0 + i < nused
+                    ? __ldcg(reinterpret_cast<const float2*>(&g_fd_o[((sp0 + i) * nqh + qh0 + h) * FD_D + lane * 2]))
+                    : make_float2(0.0f, 0.0f);
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const int sp = sp0 + i;
+            if (sp >= nused) break;           // uniform across the warp
+            #pragma unroll
+            for (int h = 0; h < FD_G; h++) {
+                float w = __shfl_sync(0xffffffffu, sp < 32 ? wa[h] : wb[h], sp & 31);
+                float lsp = __shfl_sync(0xffffffffu, sp < 32 ? la[h] : lb[h], sp & 31);
+                L[h]  = __fmaf_rn(lsp, w, L[h]);      // explicit: the serial loop contracted to FMA
+                o0[h] = __fmaf_rn(ov[i][h].x, w, o0[h]);
+                o1[h] = __fmaf_rn(ov[i][h].y, w, o1[h]);
+            }
+        }
+    }
     #pragma unroll
     for (int h = 0; h < FD_G; h++) {
-        const int qh = qh0 + h;
-        float M = -FLT_MAX;
-        for (int sp = 0; sp < nsplit; sp++) M = fmaxf(M, __ldcg(&g_fd_ml[(sp * nqh + qh) * 2]));
-        float L = 0.0f, o0 = 0.0f, o1 = 0.0f;
-        for (int sp = 0; sp < nsplit; sp++) {
-            const int idx = sp * nqh + qh;
-            float w = __expf(__ldcg(&g_fd_ml[idx * 2]) - M);
-            L  += __ldcg(&g_fd_ml[idx * 2 + 1]) * w;
-            o0 += __ldcg(&g_fd_o[idx * FD_D + lane * 2]) * w;
-            o1 += __ldcg(&g_fd_o[idx * FD_D + lane * 2 + 1]) * w;
-        }
-        float inv = 1.0f / L;
-        *reinterpret_cast<half2*>(O + qh * FD_D + lane * 2) = __floats2half2_rn(o0 * inv, o1 * inv);
+        float inv = 1.0f / L[h];
+        *reinterpret_cast<half2*>(O + (qh0 + h) * FD_D + lane * 2) = __floats2half2_rn(o0[h] * inv, o1[h] * inv);
     }
     if (lane == 0) g_fd_count[kvh] = 0;  // ready for the next launch
 }
