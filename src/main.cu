@@ -78,7 +78,7 @@ int main(int argc, char** argv) {
         printf("%d", prompt_tokens[i]);
         if (i + 1 < prompt_tokens.size()) printf(", ");
     }
-    if (prompt_tokens.size() > 16) printf(", ...");
+    if (prompt_tokens.size() > 16) printf("...");
     printf("]\n\n");
 
     if (prompt_tokens.empty()) {

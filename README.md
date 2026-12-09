@@ -171,7 +171,10 @@ What changed from FA-lite: a causal mask with per-row positions `start + i` and 
 llama-cuda-inference/
 ├── CMakeLists.txt                      # Build config (SM arch configurable)
 ├── README.md
-├── scripts/benchmark.sh                # Prefill / decode throughput sweep
+├── scripts/
+│   ├── benchmark.sh                    # Prefill / decode throughput sweep
+│   ├── check_tokenizer.py              # Tokenizer vs HF tokenizers (ids and pre-tokenizer pieces)
+│   └── gen_unicode_ranges.py           # Generates include/model/unicode_ranges.h
 │
 ├── include/
 │   ├── kernels/kernels.cuh             # All kernel launch declarations
@@ -180,7 +183,8 @@ llama-cuda-inference/
 │   │   ├── inference.h                 # Inference engine (buffers, KV cache)
 │   │   ├── safetensors.h               # Safetensors file parser
 │   │   ├── weight_loader.h             # HF weight loading + dtype conversion
-│   │   └── tokenizer.h                 # BPE tokenizer
+│   │   ├── tokenizer.h                 # BPE tokenizer
+│   │   └── unicode_ranges.h            # Unicode L / N code point ranges (generated)
 │   └── utils/cuda_utils.cuh            # CUDA_CHECK, warp/block reduce, cdiv
 │
 ├── src/
@@ -197,11 +201,12 @@ llama-cuda-inference/
 │   │   ├── inference.cu                # Forward pass orchestration
 │   │   ├── safetensors.cpp             # Safetensors parser (mmap / MapViewOfFile, hand-written JSON)
 │   │   ├── weight_loader.cpp           # Weight loading (F16/BF16/F32 → FP16)
-│   │   └── tokenizer.cpp              # BPE tokenizer (byte-level, greedy merge)
+│   │   └── tokenizer.cpp               # Llama 3 pre-tokenizer + byte-level BPE
 │   └── main.cu                         # CLI entry point
 │
 └── tests/
-    └── test_kernels.cu                 # Per-kernel unit tests with CPU reference
+    ├── test_kernels.cu                 # Per-kernel unit tests with CPU reference
+    └── tokenizer_check.cpp             # Tokenizer cases with ids from HF
 ```
 
 **~4000 lines** of hand-written CUDA/C++. Zero external dependencies beyond CUDA toolkit.
@@ -245,6 +250,13 @@ token also needs "Read contents of gated repos you can access" enabled.
 
 Tests cover every kernel with CPU reference implementations and cross-variant consistency checks (e.g., flash attention output matches naive attention, all three GEMMs agree at Llama projection sizes, wmma edge-tile shapes like M=1 and 37×50×72).
 
+The tokenizer has its own check, 16 built-in cases with ids from HF, and a comparison against HF
+`tokenizers` on hand-written and random strings (needs `pip install tokenizers`):
+```bash
+./tokenizer_check ./models/Llama-3.2-1B/tokenizer.json
+python scripts/check_tokenizer.py ./models/Llama-3.2-1B ./tokenizer_check 20000
+```
+
 ## Design Decisions
 
 ### FP16 Storage, FP32 Accumulation
@@ -267,6 +279,34 @@ Separate K/V per layer. During prefill, positions `[0, seq_len)` are filled. Dur
 
 ### Hand-Written JSON Parser
 Both safetensors headers and tokenizer.json use a minimal hand-written JSON parser. This avoids the nlohmann/json dependency (300K+ lines) for parsing two specific, well-defined JSON structures.
+
+### Pre-tokenizer
+
+Llama 3's `tokenizer.json` splits the text with a regex before BPE, and merges never cross the
+pieces:
+
+```
+(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+```
+
+Without it, BPE ran over the whole byte string, so pieces could merge across word and number
+boundaries: `2024` became `20`+`24` instead of `202`+`4`, and `  leading` became `  `+`leading`
+instead of ` `+` leading`. `std::regex` has no `\p{L}`, so the pattern is matched by hand
+(`pretoken_end` in `tokenizer.cpp`): the seven alternatives are tried in order at each position,
+and the two with backtracking are worked out directly (`\s*[\r\n]+` ends at the last line break
+in the whitespace run; `\s+(?!\S)` takes the run minus its last character unless the run ends the
+text). `\p{L}` and `\p{N}` are binary searches in code point ranges that
+`scripts/gen_unicode_ranges.py` generates from Python's `unicodedata` (Unicode 15.0, the same
+version as the HF `tokenizers` build used for checking). The model also sets `ignore_merges`:
+a piece that is already a vocab entry is taken whole instead of being merged up from bytes.
+
+`scripts/check_tokenizer.py` runs 30 hand-written strings (contractions in both cases, digit runs,
+`\r\n`, tabs, CJK, Arabic-Indic and fullwidth digits, Roman numerals, emoji with ZWJ, no-break and
+ideographic spaces, the long s `ſ` that case-folds to `s` in `'ſ`) and 20,000 random strings over a
+mixed alphabet through `tokenizer_check` and through HF `tokenizers` 0.23. It compares the ids and,
+separately, the pre-tokenizer pieces (byte lengths, from HF's `pre_tokenize_str` offsets), because
+two different splits can give the same ids when no merge applies across the boundary. All 20,030
+match on both. The tokenizer before this change matched 1,600 of 2,030 on ids.
 
 ### Safetensors with mmap
 Weight files are memory-mapped (`mmap` on POSIX, `MapViewOfFile` on Windows), letting the OS manage page loading. Tensor data is accessed via offset into the mapped region: F16 tensors are copied straight from the mapping to the GPU, while BF16 tensors (what Llama 3.2 ships) are converted to FP16 on the CPU first.
@@ -302,7 +342,12 @@ the official checkpoint:
 | Prompt | Generated | Result |
 |--------|-----------|--------|
 | `The capital of France is` | 32 tokens | prompt ids and all 32 generated tokens identical |
-| `In 2024, the GPU had 16,384 cores. def fib(n): return` | 64 tokens | generated text identical; prompt tokenized differently (see Limitations) |
+| `In 2024, the GPU had 16,384 cores. def fib(n): return` | 64 tokens | prompt ids and generated text identical |
+
+The second prompt was first checked before the tokenizer had Llama 3's pre-tokenizer, when `2024`
+became `20`+`24` instead of HF's `202`+`4`; the generated text matched anyway. With the
+pre-tokenizer the prompt ids equal HF's, and the generated text is unchanged. The tokenizer alone
+is checked against HF `tokenizers` by `scripts/check_tokenizer.py` (see [Pre-tokenizer](#pre-tokenizer)).
 
 ## Performance
 
@@ -836,7 +881,7 @@ Not implemented yet, in the order the measurements suggest:
 
 - Batch size 1, greedy decoding only (`sample_top_p` is a stub that falls back to greedy).
 - Model shape is hardcoded in `llama_config.h` for Llama 3.2 1B, with `max_seq_len` = 2048.
-- The tokenizer doesn't implement Llama 3's regex pre-tokenization; BPE merges run over the whole byte string, so some inputs tokenize differently from HF. Digits are one case: `2024` becomes `20`+`24` here and `202`+`4` in HF, which splits numbers into groups of at most three digits first.
+- Special-token strings in the prompt text (e.g. a literal `<|eot_id|>`) are tokenized as plain text; HF matches them as added tokens first.
 
 ## License
 

@@ -1,4 +1,5 @@
 #include "model/tokenizer.h"
+#include "model/unicode_ranges.h"
 
 #include <fstream>
 #include <sstream>
@@ -175,7 +176,146 @@ int utf8_len(unsigned char c) {
     return 1;
 }
 
+// ============================================================
+//  Pre-tokenizer
+//
+//  tokenizer.json splits the text with this regex before BPE, and BPE
+//  never merges across the pieces:
+//
+//    (?i:'s|'t|'re|'ve|'m|'ll|'d)            contractions
+//    |[^\r\n\p{L}\p{N}]?\p{L}+              a word, with one leading non-letter
+//    |\p{N}{1,3}                             numbers, at most 3 digits
+//    | ?[^\s\p{L}\p{N}]+[\r\n]*               punctuation runs
+//    |\s*[\r\n]+                             whitespace up to a line break
+//    |\s+(?!\S)                              whitespace, leaving the last
+//                                            space for the next word
+//    |\s+
+//
+//  Matched by hand, alternatives tried in order at each position as a
+//  backtracking engine does (HF tokenizers runs it on Oniguruma). \p{L}
+//  and \p{N} are the Unicode categories (unicode_ranges.h); \s is
+//  White_Space. scripts/check_tokenizer.py compares the pieces with HF's.
+// ============================================================
+
+constexpr uint32_t kInvalid = 0xFFFFFFFF;  // byte that isn't valid UTF-8: none of L, N, \s
+
+template <size_t N>
+bool in_ranges(const CodepointRange (&r)[N], uint32_t cp) {
+    size_t lo = 0, hi = N;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (cp < r[mid].lo) hi = mid;
+        else if (cp > r[mid].hi) lo = mid + 1;
+        else return true;
+    }
+    return false;
+}
+
+bool is_letter(uint32_t c) { return c != kInvalid && in_ranges(kUnicodeLetters, c); }
+bool is_number(uint32_t c) { return c != kInvalid && in_ranges(kUnicodeNumbers, c); }
+bool is_space(uint32_t c) {
+    return (c >= 0x09 && c <= 0x0D) || c == 0x20 || c == 0x85 || c == 0xA0 || c == 0x1680 ||
+           (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F ||
+           c == 0x205F || c == 0x3000;
+}
+bool is_newline(uint32_t c) { return c == '\r' || c == '\n'; }
+
+// Decode UTF-8 into code points, keeping each one's byte offset (offs has one
+// extra entry, the text length). An invalid byte becomes kInvalid on its own.
+void decode_utf8(const std::string& t, std::vector<uint32_t>& cps, std::vector<size_t>& offs) {
+    for (size_t i = 0; i < t.size();) {
+        unsigned char c = (unsigned char)t[i];
+        int n = utf8_len(c);
+        uint32_t cp = n == 1 ? c : c & (0x7F >> n);
+        bool ok = (n > 1 || c < 0x80) && i + n <= t.size();
+        for (int k = 1; ok && k < n; k++) {
+            unsigned char cc = (unsigned char)t[i + k];
+            ok = (cc & 0xC0) == 0x80;
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (!ok) { cp = kInvalid; n = 1; }
+        cps.push_back(cp);
+        offs.push_back(i);
+        i += n;
+    }
+    offs.push_back(t.size());
+}
+
+// End (code point index) of the regex match starting at i
+size_t pretoken_end(const std::vector<uint32_t>& cp, size_t i) {
+    const size_t n = cp.size();
+    auto at = [&](size_t k) { return k < n ? cp[k] : kInvalid; };
+    auto L = [&](size_t k) { return k < n && is_letter(cp[k]); };
+    auto N = [&](size_t k) { return k < n && is_number(cp[k]); };
+    auto S = [&](size_t k) { return k < n && is_space(cp[k]); };
+    auto P = [&](size_t k) { return k < n && !is_space(cp[k]) && !is_letter(cp[k]) && !is_number(cp[k]); };
+
+    // (?i:'s|'t|'re|'ve|'m|'ll|'d); U+017F (long s) case-folds to s
+    if (cp[i] == '\'') {
+        auto lower = [&](size_t k) {
+            uint32_t c = at(k);
+            return c >= 'A' && c <= 'Z' ? c + 32 : c == 0x17F ? (uint32_t)'s' : c;
+        };
+        uint32_t a = lower(i + 1), b = lower(i + 2);
+        if (a == 's' || a == 't') return i + 2;
+        if ((a == 'r' || a == 'v') && b == 'e') return i + 3;
+        if (a == 'm') return i + 2;
+        if (a == 'l' && b == 'l') return i + 3;
+        if (a == 'd') return i + 2;
+    }
+
+    // [^\r\n\p{L}\p{N}]?\p{L}+
+    size_t j = i;
+    if (!L(i) && !N(i) && !is_newline(cp[i]) && L(i + 1)) j = i + 1;
+    if (L(j)) {
+        while (L(j)) j++;
+        return j;
+    }
+
+    // \p{N}{1,3}
+    if (N(i)) {
+        j = i;
+        while (j < i + 3 && N(j)) j++;
+        return j;
+    }
+
+    // ' ?[^\s\p{L}\p{N}]+[\r\n]*'
+    j = (cp[i] == ' ' && P(i + 1)) ? i + 1 : i;
+    if (P(j)) {
+        while (P(j)) j++;
+        while (j < n && is_newline(cp[j])) j++;
+        return j;
+    }
+
+    if (S(i)) {
+        size_t e = i;
+        while (S(e)) e++;
+        // \s*[\r\n]+ : \s* backs off to the last line break in the run
+        for (size_t k = e; k > i; k--)
+            if (is_newline(cp[k - 1])) return k;
+        // \s+(?!\S) : the whole run at the end of the text, otherwise all but its last char
+        if (e == n) return e;
+        if (e - i >= 2) return e - 1;
+        return e;  // \s+
+    }
+
+    return i + 1;  // not reached: every code point is L, N, \s or punctuation
+}
+
 } // anonymous namespace
+
+std::vector<std::string> Tokenizer::pretokenize(const std::string& text) {
+    std::vector<uint32_t> cps;
+    std::vector<size_t> offs;
+    decode_utf8(text, cps, offs);
+    std::vector<std::string> pieces;
+    for (size_t i = 0; i < cps.size();) {
+        size_t e = pretoken_end(cps, i);
+        pieces.push_back(text.substr(offs[i], offs[e] - offs[i]));
+        i = e;
+    }
+    return pieces;
+}
 
 // ============================================================
 //  Tokenizer implementation
@@ -294,6 +434,10 @@ bool Tokenizer::load(const std::string& path) {
         printf("  Loaded %zu merges\n", merges_.size());
     }
 
+    // ignore_merges: a pre-tokenized piece that is a vocab entry is not split by BPE
+    i = model_start;
+    ignore_merges_ = find_key(json, i, "ignore_merges") && json.compare(i, 4, "true") == 0;
+
     // Find added_tokens (special tokens like BOS, EOS)
     i = saved_i;
     if (find_key(json, i, "added_tokens")) {
@@ -390,32 +534,35 @@ std::vector<int> Tokenizer::encode(const std::string& text, bool add_bos) const 
 
     if (text.empty()) return ids;
 
-    // Byte-level BPE: start with one token per byte, each byte written as
-    // its byte-level alphabet character (that is how the vocab spells it)
+    // Split with the pre-tokenizer regex, then run byte-level BPE inside each piece.
+    // Each byte is written as its byte-level alphabet character (that is how the
+    // vocab spells it). With ignore_merges, a piece that is already a vocab entry
+    // is taken whole.
     const ByteAlphabet& alpha = byte_alphabet();
     std::vector<std::string> tokens;
-    for (unsigned char c : text) {
-        tokens.push_back(alpha.to_char[c]);
-    }
-
-    // Apply BPE merges
-    apply_bpe(tokens);
-
-    // Convert tokens to IDs
-    for (auto& tok : tokens) {
-        auto it = token_to_id_.find(tok);
-        if (it != token_to_id_.end()) {
+    for (const std::string& piece : pretokenize(text)) {
+        std::string whole;
+        for (unsigned char c : piece) whole += alpha.to_char[c];
+        auto it = token_to_id_.find(whole);
+        if (ignore_merges_ && it != token_to_id_.end()) {
             ids.push_back(it->second);
-        } else {
-            // Unknown token — fall back to its single-byte characters
-            for (size_t p = 0; p < tok.size();) {
-                int n = utf8_len((unsigned char)tok[p]);
-                auto bit = token_to_id_.find(tok.substr(p, n));
-                if (bit != token_to_id_.end()) {
-                    ids.push_back(bit->second);
+            continue;
+        }
+        tokens.clear();
+        for (unsigned char c : piece) tokens.push_back(alpha.to_char[c]);
+        apply_bpe(tokens);
+        for (auto& tok : tokens) {
+            auto tit = token_to_id_.find(tok);
+            if (tit != token_to_id_.end()) {
+                ids.push_back(tit->second);
+            } else {
+                // Unknown token — fall back to its single-byte characters
+                for (size_t p = 0; p < tok.size();) {
+                    int n = utf8_len((unsigned char)tok[p]);
+                    auto bit = token_to_id_.find(tok.substr(p, n));
+                    if (bit != token_to_id_.end()) ids.push_back(bit->second);
+                    p += n;
                 }
-                // If even the byte isn't in vocab, skip it
-                p += n;
             }
         }
     }
