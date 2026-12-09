@@ -11,7 +11,7 @@ capital and largest city. Paris is the most populous urban area in the European 
 
 **Status:** runs the official `meta-llama/Llama-3.2-1B` checkpoint end to end. Greedy output
 matches HF `transformers` token for token on the prompts checked (see [Correctness](#correctness)).
-Every kernel is also unit-tested against a CPU reference (20 tests), and the forward pass runs
+Every kernel is also unit-tested against a CPU reference (21 tests), and the forward pass runs
 clean under `compute-sanitizer`. Decode runs at ~273 tok/s at 128 tokens and ~254 tok/s for 200
 tokens after an 1802-token prompt. A split-KV decode attention kernel keeps long contexts from slowing it down. It started at ~14.6:
 transposing weights at load time brought it to ~51, a dedicated M=1 GEMV to ~200, fusing
@@ -21,7 +21,7 @@ QKV split and RoPE into fewer kernels (197 → 83 per step) added another ~7% (~
 1000 tokens). The large decode projections stream weights at 92–95% of
 DRAM bandwidth. Prefill attention runs on Tensor Cores (a port of the author's FlashAttention-lite
 v5), and the projections use a block-tiled `mma.sync` GEMM at 70–78 TFLOPS, so a 2K-token prefill
-takes ~60 ms, down from ~715 ms; see [Performance](#performance).
+takes ~54 ms, down from ~715 ms; see [Performance](#performance).
 
 ## Architecture
 
@@ -750,6 +750,54 @@ every run in this session landed at ~60 ms.
 Generated text is identical to `a99c90d` on both [Correctness](#correctness) prompts and on
 50 tokens after 514- and 1996-token prompts. 20/20 unit tests pass.
 
+### Prefill GEMM epilogue
+
+The GEMM wrote its accumulators straight to global memory as 4-byte `half2` stores, and two
+element-wise kernels followed: `silu_mul_interleaved` after gate/up (which also meant writing and
+re-reading a `[M, 16384]` buffer, 65 MB at M = 2002) and `residual_add` after o and down. The
+epilogue now rounds the 128×128 tile to FP16 into shared memory (the pipeline buffers, free once
+the k loop is done; rows padded by 8 halves so a fragment store hits 32 different banks) and
+writes it out in 16-byte chunks, with three variants:
+
+- **plain**: the tile as is (qkv).
+- **residual** (o, down): `C += A×B`. Each chunk of C is read, the FP16 tile values added, and
+  the result written back, rounded like a GEMM into a buffer followed by `residual_add_kernel`.
+- **SwiGLU** (gate/up): a 128-column tile is two interleaved gate/up group pairs, so it yields 64
+  finished columns of `silu(g)·u`, computed from the FP16 values with the math of
+  `silu_mul_interleaved`. The GEMM writes `[M, 8192]` directly.
+
+A unit test compares both fused variants with the two-kernel sequences bit for bit (M = 1, 130,
+300 and 2002, K up to 8192).
+
+nsys, 1996-token prefill, each run after a warm-up run, 2 runs per build:
+
+| | Before | After |
+|---|---|---|
+| kernels | 210 | **162** |
+| `silu_mul_interleaved` + `residual_add` | 3.46–3.79 + 1.30–1.31 ms | — |
+| gate/up GEMMs (16) | 24.15–25.29 ms | 24.46–25.65 ms |
+| o + down GEMMs (32) | 16.34–17.20 ms | 16.48–17.36 ms |
+| prefill span | 57.45 / 60.14 ms | **53.07 / 56.19 ms** |
+
+The GEMMs themselves didn't get faster: the 16-byte stores and the halved gate/up output made
+no measurable difference to a kernel that is limited by its MMA pipe. The gain is the two removed
+kernels.
+
+End to end, interleaved, 3 runs per build, 3 s idle before each:
+
+| Prompt tokens | Before | After |
+|---|---|---|
+| 134  | 11.4–12.1 ms | 11.2–11.8 ms |
+| 514  | 21.9–22.9 ms | 21.2–22.3 ms |
+| 1027 | 35.7–38.0 ms | **33.7–35.5 ms** |
+| 1996 | 57.6–58.0 ms | **53.1–54.8 ms** (−7%) |
+
+At 134 and 514 tokens the difference is within run-to-run noise. Generated text is identical to
+`c08ae9b` on both [Correctness](#correctness) prompts and on 50 tokens after 514- and
+1996-token prompts, and identical between graph and `LLAMA_NO_GRAPH=1`. 21/21 unit tests pass;
+`compute-sanitizer` memcheck, racecheck and synccheck report 0 errors on a 134-token prefill, and
+memcheck 0 errors on the tests.
+
 To sweep prefill and decode throughput:
 ```bash
 ./scripts/benchmark.sh ./models/Llama-3.2-1B [build_dir]
@@ -770,12 +818,13 @@ Done:
 - **QKV split and RoPE in the GEMV epilogue** (see [QKV split and RoPE in the GEMV epilogue](#qkv-split-and-rope-in-the-gemv-epilogue)): one 64-column GEMV block is one head, so it rotates Q/K itself and writes Q, K and V to their destinations, bit-identical. 131 → 83 kernels per decode step; +1.6% decode at 1000 tokens.
 - **Block-tiled mma.sync prefill GEMM** (see [Prefill GEMM](#prefill-gemm)): shared-memory tiles reused by 8 warps, 3-stage cp.async, swizzled `ldmatrix`, `mma.sync`. 13–15 → 70–78 TFLOPS; 2K-token prefill ~236 → ~55 ms.
 - **Prefill GEMM block order** (see [Prefill GEMM block order](#prefill-gemm-block-order)): row tiles of one column strip run together, so B is read from DRAM about once. gate/up 2.65 → 1.52 ms; 2K-token prefill ~78 → ~60 ms.
+- **Prefill GEMM epilogue** (see [Prefill GEMM epilogue](#prefill-gemm-epilogue)): tile staged in shared memory, 16-byte stores, residual add (o, down) and SwiGLU (gate/up) in the epilogue, bit-identical. 210 → 162 prefill kernels; 2K-token prefill ~58 → ~54 ms.
 
 Not implemented yet, in the order the measurements suggest:
 
 1. **Decode step** — a layer is now 5 kernels (QKV, attention, o, gate/up, down), and a step is 83. Idle time is down to ~119 µs (3.4%). The GEMVs take ~3.12 ms of the 3.35 ms of kernel time for 2.47 GB of weights (~790 GB/s, 88% of spec). What is left on this path is small: the RMSNorm prologue (~1–1.6 µs per fused GEMV, ~50 µs per step) could overlap with the first weight loads, and the GEMVs could move a few percent closer to bandwidth.
 
-2. **Prefill GEMM tail and epilogue** — the mma.sync GEMM is pipe-bound at 70–78 TFLOPS, but o and down run 1.83 waves, and the epilogue writes 4-byte half2 stores straight from the accumulators. Split-K or a 128×64 tile for N = 2048, and an shmem-staged 16-byte store, are the next things to try. `silu_mul_interleaved` (4.6%) could also fold into the gate/up GEMM's epilogue.
+2. **Prefill GEMM tail** — the GEMMs are ~87% of a 2K prefill and limited by the MMA pipe. o and down (16.5 ms of ~53) run 256 blocks on 140 slots at M = 2002, 1.83 waves, so ~9% of their slot time is idle; split-K or a stream-K schedule could recover up to ~1.5 ms. How many waves there are depends on the prompt length, so the gain varies with M.
 
 3. **KV Cache quantization** — Storing the KV cache in INT8/FP8 would halve its memory and allow longer sequences. Requires dequantize-on-the-fly in the attention kernel.
 

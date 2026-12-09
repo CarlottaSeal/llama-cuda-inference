@@ -288,6 +288,11 @@ void LlamaInference::forward_impl(const LlamaWeights& weights, int seq_len, int 
                        gemv_supported(C::hidden_size) &&
                        gemv_qkv_rope_supported(C::q_dim, C::kv_dim, C::head_dim);
 
+    // Prefill projections that go to the mma.sync GEMM can take its residual / SwiGLU epilogue
+    auto mma = [&](const half* Cp, const half* A, const half* B, int N, int K) {
+        return seq_len > 1 && use_wmma_ && gemm_mma_supported(Cp, A, B, seq_len, N, K);
+    };
+
     // ---- Step 1: Embedding lookup ----
     // hidden[seq_len, hidden_size] = embedding_table[token_ids[start_pos:]]
     launch_embedding(buf_.hidden, weights.embedding,
@@ -366,6 +371,9 @@ void LlamaInference::forward_impl(const LlamaWeights& weights, int seq_len, int 
         // 2i–j. O projection and residual: hidden += attn_out[seq, q_dim] × W_o
         if (fused) {
             launch_gemv_residual(buf_.hidden, buf_.attn_out, layer.o_proj, C::hidden_size, C::q_dim);
+        } else if (mma(buf_.hidden, buf_.attn_out, layer.o_proj, C::hidden_size, C::q_dim)) {
+            launch_gemm_mma_residual(buf_.hidden, buf_.attn_out, layer.o_proj,
+                                     seq_len, C::hidden_size, C::q_dim);
         } else {
             gemm(buf_.ffn_out, buf_.attn_out, layer.o_proj, seq_len, C::hidden_size, C::q_dim);
             launch_residual_add(buf_.hidden, buf_.hidden, buf_.ffn_out,
@@ -384,16 +392,25 @@ void LlamaInference::forward_impl(const LlamaWeights& weights, int seq_len, int 
         } else {
             launch_rmsnorm(buf_.hidden2, buf_.hidden, layer.ffn_norm,
                            seq_len, C::hidden_size, C::rms_norm_eps);
-            // Prefill: one GEMM into gate_up[seq, 2·intermediate], then SwiGLU
-            gemm(buf_.gate_up, buf_.hidden2, layer.gate_up_proj,
-                 seq_len, 2 * C::intermediate_size, C::hidden_size);
-            launch_silu_mul_interleaved(buf_.gate, buf_.gate_up, seq_len, C::intermediate_size);
+            if (mma(buf_.gate, buf_.hidden2, layer.gate_up_proj, 2 * C::intermediate_size, C::hidden_size)) {
+                // Prefill: one GEMM with SwiGLU in its epilogue
+                launch_gemm_mma_swiglu(buf_.gate, buf_.hidden2, layer.gate_up_proj,
+                                       seq_len, C::intermediate_size, C::hidden_size);
+            } else {
+                // One GEMM into gate_up[seq, 2·intermediate], then SwiGLU
+                gemm(buf_.gate_up, buf_.hidden2, layer.gate_up_proj,
+                     seq_len, 2 * C::intermediate_size, C::hidden_size);
+                launch_silu_mul_interleaved(buf_.gate, buf_.gate_up, seq_len, C::intermediate_size);
+            }
         }
 
         // 2m–n. Down projection and residual: hidden += gate[seq, intermediate] × W_down
         if (fused) {
             launch_gemv_residual(buf_.hidden, buf_.gate, layer.down_proj, C::hidden_size,
                                  C::intermediate_size);
+        } else if (mma(buf_.hidden, buf_.gate, layer.down_proj, C::hidden_size, C::intermediate_size)) {
+            launch_gemm_mma_residual(buf_.hidden, buf_.gate, layer.down_proj,
+                                     seq_len, C::hidden_size, C::intermediate_size);
         } else {
             gemm(buf_.ffn_out, buf_.gate, layer.down_proj, seq_len, C::hidden_size, C::intermediate_size);
             launch_residual_add(buf_.hidden, buf_.hidden, buf_.ffn_out,

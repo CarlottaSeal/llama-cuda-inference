@@ -39,6 +39,8 @@ void launch_gemm_wmma(half* C, const half* A, const half* B, int M, int N, int K
 // Needs K % 32 == 0, N % 128 == 0 and 16-byte aligned pointers; any M.
 bool gemm_mma_supported(const half* C, const half* A, const half* B, int M, int N, int K);
 void launch_gemm_mma(half* C, const half* A, const half* B, int M, int N, int K);
+// C[M,N] += A × B, rounded like launch_gemm_mma into a buffer + launch_residual_add.
+void launch_gemm_mma_residual(half* C, const half* A, const half* B, int M, int N, int K);
 // Decode GEMV: y[N] = x[K] × W[K,N] (row-major W). Needs N % 8 == 0.
 // With norm_w, x is first replaced by RMSNorm(x) * norm_w (same result as
 // launch_rmsnorm into a buffer); needs gemv_norm_supported(K).
@@ -76,6 +78,9 @@ void launch_gemv_swiglu(half* out, const half* x, const half* W_gate_up, int I, 
                         const half* norm_w = nullptr, float eps = 0.0f);
 // Prefill: out[rows, I] = silu(gate) * up, read from the interleaved [rows, 2*I] GEMM output.
 void launch_silu_mul_interleaved(half* out, const half* gate_up, int rows, int I);
+// Prefill in one launch: out[M, I] = SwiGLU of A × W_gate_up, same result as launch_gemm_mma
+// into [M, 2*I] + launch_silu_mul_interleaved. Needs gemm_mma_supported for N = 2*I.
+void launch_gemm_mma_swiglu(half* out, const half* A, const half* B_gate_up, int M, int I, int K);
 
 // --- M5: Attention ---
 void launch_attention_naive(half* out, const half* Q, const half* K, const half* V, int seq_len, int kv_len, int num_q_heads, int num_kv_heads, int head_dim, float scale);

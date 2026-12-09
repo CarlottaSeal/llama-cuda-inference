@@ -275,6 +275,12 @@ void launch_gemm_wmma(half* C, const half* A, const half* B,
 //      ldmatrix.trans (B is row-major [K, N]), so the MMA sees B column-major.
 //    - Shared tiles are XOR-swizzled in 16 B chunks so the 8 rows one
 //      ldmatrix phase reads land in 8 different bank groups.
+//    - Epilogue: the 128×128 tile is rounded to FP16 into shared memory
+//      (the pipeline buffers, now free), then written out in 16 B chunks.
+//      MG_RESIDUAL adds it to C (C += A×B, rounded like residual_add);
+//      MG_SWIGLU reads the tile as two interleaved gate/up group pairs
+//      and writes silu(g)·u, 64 columns of out[M, N/2], with the math of
+//      silu_mul_interleaved.
 //  Needs K % 32 == 0, N % 128 == 0 and 16-byte aligned A/B/C; rows past M are
 //  zero-filled on load and masked on store.
 // ============================================================
@@ -287,12 +293,18 @@ constexpr int MG_BM = 128, MG_BN = 128, MG_BK = 32, MG_STAGES = 3, MG_THREADS = 
 constexpr int MG_A_HALVES = MG_BM * MG_BK;   // per stage
 constexpr int MG_B_HALVES = MG_BK * MG_BN;
 constexpr int MG_SMEM_BYTES = MG_STAGES * (MG_A_HALVES + MG_B_HALVES) * (int)sizeof(half);
+constexpr int MG_CT_STRIDE = MG_BN + 8;   // staged C tile row, padded: a fragment store hits 32 banks
+static_assert(MG_BM * MG_CT_STRIDE * (int)sizeof(half) <= MG_SMEM_BYTES, "C tile must fit the pipeline smem");
+static_assert(MG_BN == 4 * GATE_UP_GROUP, "a tile holds two gate/up group pairs");
+
+enum { MG_PLAIN, MG_RESIDUAL, MG_SWIGLU };
 
 // A tile row = 32 halves = 4 chunks (64 B, two rows per 128 B line): chunk c of row r at c ^ ((r/2) % 4)
 __device__ __forceinline__ int a_off(int r, int c) { return r * MG_BK + ((c ^ (r >> 1)) & 3) * 8; }
 // B tile row = 128 halves = 16 chunks: the low 3 bits of the chunk index are XORed with r % 8
 __device__ __forceinline__ int b_off(int r, int c) { return r * MG_BN + (((c ^ r) & 7) | (c & 8)) * 8; }
 
+template <int EPI>
 __global__ void __launch_bounds__(MG_THREADS, 2)
 gemm_mma_kernel(half* __restrict__ C, const half* __restrict__ A, const half* __restrict__ B,
                 int M, int N, int K) {
@@ -362,17 +374,62 @@ gemm_mma_kernel(half* __restrict__ C, const half* __restrict__ A, const half* __
         }
     }
 
-    // m16n8 accumulator: c0,c1 at (lane/4, 2·(lane%4) + {0,1}), c2,c3 eight rows down
+    // Stage the tile as FP16. m16n8 accumulator: c0,c1 at (lane/4, 2·(lane%4) + {0,1}),
+    // c2,c3 eight rows down
+    cp_async_wait<0>();
+    __syncthreads();                      // every warp is done reading the pipeline buffers
+    half* ct = mg_smem;                   // [BM][CT_STRIDE]
 #pragma unroll
     for (int mi = 0; mi < 4; mi++) {
-        int row = bm + wm * 64 + mi * 16 + (lane >> 2);
+        int r = wm * 64 + mi * 16 + (lane >> 2);
 #pragma unroll
         for (int ni = 0; ni < 4; ni++) {
-            int col = bn + wn * 32 + ni * 8 + (lane & 3) * 2;
-            if (row < M)
-                *reinterpret_cast<uint32_t*>(C + (size_t)row * N + col) = pack_half2(acc[mi][ni][0], acc[mi][ni][1]);
-            if (row + 8 < M)
-                *reinterpret_cast<uint32_t*>(C + (size_t)(row + 8) * N + col) = pack_half2(acc[mi][ni][2], acc[mi][ni][3]);
+            int c = wn * 32 + ni * 8 + (lane & 3) * 2;
+            *reinterpret_cast<uint32_t*>(ct + r * MG_CT_STRIDE + c)       = pack_half2(acc[mi][ni][0], acc[mi][ni][1]);
+            *reinterpret_cast<uint32_t*>(ct + (r + 8) * MG_CT_STRIDE + c) = pack_half2(acc[mi][ni][2], acc[mi][ni][3]);
+        }
+    }
+    __syncthreads();
+
+    if constexpr (EPI == MG_SWIGLU) {
+        // Tile columns g[0:32] u[0:32] g[32:64] u[32:64] → 64 outputs per row, 8 chunks
+        constexpr int G = GATE_UP_GROUP;
+        const int I = N / 2;
+#pragma unroll
+        for (int j = 0; j < MG_BM * 8 / MG_THREADS; j++) {
+            int i = tid + j * MG_THREADS, r = i >> 3, oc = i & 7;
+            if (bm + r >= M) continue;
+            int gc = (oc >> 2) * 2 * G + (oc & 3) * 8;          // gate chunk; up is G further
+            uint4 gv = *reinterpret_cast<const uint4*>(ct + r * MG_CT_STRIDE + gc);
+            uint4 uv = *reinterpret_cast<const uint4*>(ct + r * MG_CT_STRIDE + gc + G);
+            const half* gh = reinterpret_cast<const half*>(&gv);
+            const half* uh = reinterpret_cast<const half*>(&uv);
+            uint4 ov;
+            half* oh = reinterpret_cast<half*>(&ov);
+#pragma unroll
+            for (int e = 0; e < 8; e++) {
+                float g = __half2float(gh[e]), u = __half2float(uh[e]);
+                float sigmoid_g = 1.0f / (1.0f + expf(-g));
+                float silu_g = g * sigmoid_g;
+                oh[e] = __float2half(silu_g * u);
+            }
+            *reinterpret_cast<uint4*>(C + (size_t)(bm + r) * I + bn / 2 + oc * 8) = ov;
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < MG_BM * 16 / MG_THREADS; j++) {
+            int i = tid + j * MG_THREADS, r = i >> 4, c = i & 15;
+            if (bm + r >= M) continue;
+            uint4 v = *reinterpret_cast<const uint4*>(ct + r * MG_CT_STRIDE + c * 8);
+            uint4* dst = reinterpret_cast<uint4*>(C + (size_t)(bm + r) * N + bn + c * 8);
+            if constexpr (EPI == MG_RESIDUAL) {
+                uint4 old = *dst;
+                const half* oh = reinterpret_cast<const half*>(&old);
+                half* vh = reinterpret_cast<half*>(&v);
+#pragma unroll
+                for (int e = 0; e < 8; e++) vh[e] = __float2half(__half2float(oh[e]) + __half2float(vh[e]));
+            }
+            *dst = v;
         }
     }
 }
@@ -384,15 +441,28 @@ bool gemm_mma_supported(const half* C, const half* A, const half* B, int M, int 
            (uintptr_t)A % 16 == 0 && (uintptr_t)B % 16 == 0 && (uintptr_t)C % 16 == 0;
 }
 
-void launch_gemm_mma(half* C, const half* A, const half* B, int M, int N, int K) {
+template <int EPI>
+static void launch_gemm_mma_impl(half* C, const half* A, const half* B, int M, int N, int K) {
     static bool configured = false;
     if (!configured) {   // ask for the full shared-memory carveout so two 48 KB blocks fit per SM
-        CUDA_CHECK(cudaFuncSetAttribute(gemm_mma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, MG_SMEM_BYTES));
-        CUDA_CHECK(cudaFuncSetAttribute(gemm_mma_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+        CUDA_CHECK(cudaFuncSetAttribute(gemm_mma_kernel<EPI>, cudaFuncAttributeMaxDynamicSharedMemorySize, MG_SMEM_BYTES));
+        CUDA_CHECK(cudaFuncSetAttribute(gemm_mma_kernel<EPI>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
         configured = true;
     }
     dim3 grid(cdiv(M, MG_BM), N / MG_BN);
-    gemm_mma_kernel<<<grid, MG_THREADS, MG_SMEM_BYTES>>>(C, A, B, M, N, K);
+    gemm_mma_kernel<EPI><<<grid, MG_THREADS, MG_SMEM_BYTES>>>(C, A, B, M, N, K);
+}
+
+void launch_gemm_mma(half* C, const half* A, const half* B, int M, int N, int K) {
+    launch_gemm_mma_impl<MG_PLAIN>(C, A, B, M, N, K);
+}
+
+void launch_gemm_mma_residual(half* C, const half* A, const half* B, int M, int N, int K) {
+    launch_gemm_mma_impl<MG_RESIDUAL>(C, A, B, M, N, K);
+}
+
+void launch_gemm_mma_swiglu(half* out, const half* A, const half* B_gate_up, int M, int I, int K) {
+    launch_gemm_mma_impl<MG_SWIGLU>(out, A, B_gate_up, M, 2 * I, K);
 }
 
 // ============================================================

@@ -1210,6 +1210,70 @@ bool test_gemv_qkv_rope() {
     return true;
 }
 
+// The mma.sync GEMM's residual and SwiGLU epilogues against the two-kernel
+// sequences they replace, bit for bit (ragged M, a single row, long K).
+bool test_gemm_mma_epilogues() {
+    printf("Testing mma.sync GEMM epilogues... ");
+    const int shapes[][3] = { {300, 2048, 512}, {130, 256, 8192}, {1, 512, 2048}, {2002, 1024, 256} };  // {M, N, K}
+
+    auto fill = [](size_t n, int a, int b, float scale) {
+        std::vector<float> v(n);
+        for (size_t i = 0; i < n; i++) v[i] = ((int)((i * a + b) % 200) - 100) * scale;
+        return to_half(v);
+    };
+    bool ok = true;
+    for (const auto& sh : shapes) {
+        const int M = sh[0], N = sh[1], K = sh[2];
+        auto A = fill((size_t)M * K, 7, 3, 0.01f), B = fill((size_t)K * N, 11, 5, 0.01f);
+        auto R = fill((size_t)M * N, 13, 1, 0.05f);
+        half *d_A, *d_B, *d_ref, *d_got, *d_tmp;
+        CUDA_CHECK(cudaMalloc(&d_A, A.size() * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_B, B.size() * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_ref, R.size() * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_got, R.size() * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_tmp, R.size() * sizeof(half)));
+        CUDA_CHECK(cudaMemcpy(d_A, A.data(), A.size() * sizeof(half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_B, B.data(), B.size() * sizeof(half), cudaMemcpyHostToDevice));
+        if (!gemm_mma_supported(d_ref, d_A, d_B, M, N, K)) { ok = false; break; }
+
+        std::vector<half> a(R.size()), b(R.size());
+        auto cmp = [&](size_t n, const char* what) {
+            CUDA_CHECK(cudaMemcpy(a.data(), d_ref, n * sizeof(half), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(b.data(), d_got, n * sizeof(half), cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < n; i++)
+                if (memcmp(&a[i], &b[i], sizeof(half)) != 0) {
+                    fprintf(stderr, "  %s M=%d N=%d K=%d differs at %zu: %f vs %f\n", what, M, N, K, i,
+                            __half2float(a[i]), __half2float(b[i]));
+                    return false;
+                }
+            return true;
+        };
+
+        // Residual: C += A×B
+        CUDA_CHECK(cudaMemcpy(d_ref, R.data(), R.size() * sizeof(half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_got, R.data(), R.size() * sizeof(half), cudaMemcpyHostToDevice));
+        launch_gemm_mma(d_tmp, d_A, d_B, M, N, K);
+        launch_residual_add(d_ref, d_ref, d_tmp, M * N);
+        launch_gemm_mma_residual(d_got, d_A, d_B, M, N, K);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        ok = cmp(R.size(), "residual");
+
+        // SwiGLU: B read as interleaved gate/up, out[M, N/2]
+        if (ok) {
+            launch_silu_mul_interleaved(d_ref, d_tmp, M, N / 2);
+            CUDA_CHECK(cudaMemset(d_got, 0xff, R.size() * sizeof(half)));
+            launch_gemm_mma_swiglu(d_got, d_A, d_B, M, N / 2, K);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            ok = cmp((size_t)M * N / 2, "swiglu");
+        }
+        cudaFree(d_A); cudaFree(d_B); cudaFree(d_ref); cudaFree(d_got); cudaFree(d_tmp);
+        if (!ok) break;
+    }
+    TEST_ASSERT(ok, "mma.sync GEMM epilogue differs from the unfused kernels");
+    printf("PASSED\n");
+    return true;
+}
+
 // Interleave two [K, I] matrices into [K, 2I]: a[0:G] b[0:G] a[G:2G] b[G:2G] ...
 static std::vector<half> interleave_gate_up(const std::vector<half>& a, const std::vector<half>& b,
                                             int K, int I) {
@@ -1716,6 +1780,7 @@ int main() {
     run(test_gemm_realistic, "GEMM Realistic");
     run(test_gemm_wmma_edges, "GEMM wmma edges");
     run(test_gemm_mma,        "GEMM mma.sync");
+    run(test_gemm_mma_epilogues, "GEMM mma.sync epilogues");
     run(test_gemv,            "Decode GEMV");
     run(test_gate_up_fused,   "Fused gate/up + SwiGLU");
     run(test_gemv_fused,      "Fused RMSNorm / residual GEMV");
