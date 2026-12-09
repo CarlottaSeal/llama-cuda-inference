@@ -11,15 +11,17 @@ capital and largest city. Paris is the most populous urban area in the European 
 
 **Status:** runs the official `meta-llama/Llama-3.2-1B` checkpoint end to end. Greedy output
 matches HF `transformers` token for token on the prompts checked (see [Correctness](#correctness)).
-Every kernel is also unit-tested against a CPU reference (18 tests), and the forward pass runs
+Every kernel is also unit-tested against a CPU reference (20 tests), and the forward pass runs
 clean under `compute-sanitizer`. Decode runs at ~273 tok/s at 128 tokens and ~254 tok/s for 200
 tokens after an 1802-token prompt. A split-KV decode attention kernel keeps long contexts from slowing it down. It started at ~14.6:
 transposing weights at load time brought it to ~51, a dedicated M=1 GEMV to ~200, fusing
 Q/K/V into one projection added ~6%, fusing gate/up another ~2%, and replaying each decode step
-from a CUDA Graph ~10% (~273 tok/s at 128 tokens). The large decode projections stream weights at 92–95% of
+from a CUDA Graph ~10% (~273 tok/s at 128 tokens). Folding the argmax, RMSNorm, residual adds,
+QKV split and RoPE into fewer kernels (197 → 83 per step) added another ~7% (~276 tok/s over
+1000 tokens). The large decode projections stream weights at 92–95% of
 DRAM bandwidth. Prefill attention runs on Tensor Cores (a port of the author's FlashAttention-lite
 v5), and the projections use a block-tiled `mma.sync` GEMM at 70–78 TFLOPS, so a 2K-token prefill
-takes ~55 ms, down from ~715 ms; see [Performance](#performance).
+takes ~60 ms, down from ~715 ms; see [Performance](#performance).
 
 ## Architecture
 
@@ -709,6 +711,45 @@ are 85.5% of kernel time, prefill attention 4.7%, `silu_mul_interleaved` 4.6%, t
 M = 1, ragged M and K = 8192, against an FP64 reference to 1e-3 relative), and `compute-sanitizer`
 memcheck, racecheck and synccheck report 0 errors on a 132-token prefill.
 
+### Prefill GEMM block order
+
+The grid was `(N / 128, M / 128)`, so consecutive blocks walked along N. For gate/up
+(N = 16384, K = 2048) the ~140 blocks resident at once each read a different 512 KB column
+strip of B, ~70 MB together, more than the 48 MB L2. A strip is used again only by the block
+16 row tiles later, 128 blocks on, by which time it has been evicted. So the 64 MB B came from
+DRAM once per row tile, ~1 GB in all. The grid is now `(M / 128, N / 128)`: the 16 row tiles of
+one column strip run next to each other, B is read about once, and A (8 MB at M = 2002) stays
+in L2. Each tile's arithmetic is unchanged, so the output is bit-identical.
+
+nsys, 1996-token prefill, each run after a warm-up run, 2 runs per build:
+
+| | Before | After |
+|---|---|---|
+| gate/up GEMM | 2650–2713 µs | **1509–1526 µs** |
+| qkv GEMM | 307 µs | 307–308 µs |
+| o and down GEMMs (mean of both) | 512–522 µs | 511–522 µs |
+| prefill span | 75.8–77.0 ms | **57.5–58.1 ms** |
+
+qkv, o and down don't change: their B is 8–32 MB and fit in L2 either way.
+
+End to end, interleaved, 3 runs per build, 3 s idle before each:
+
+| Prompt tokens | Before | After |
+|---|---|---|
+| 134  | 13.4–13.6 ms | **11.4–11.8 ms** |
+| 514  | 26.2–26.4 ms | **22.9–23.1 ms** |
+| 1027 | 46.2–48.3 ms | **35.7–37.9 ms** |
+| 1996 | 76.2–80.3 ms | **59.8–60.3 ms** |
+
+The 55 ms 2K prefill in the table above did not reproduce in this session. `c11e3c7` itself
+took 75.5–79.0 ms for 1996 tokens, the same as the build before this change, which matches the
+"first run" times recorded there. The 134- and 514-token baselines are also slower than that
+table. What differed between the sessions hasn't been pinned down; with the new block order
+every run in this session landed at ~60 ms.
+
+Generated text is identical to `a99c90d` on both [Correctness](#correctness) prompts and on
+50 tokens after 514- and 1996-token prompts. 20/20 unit tests pass.
+
 To sweep prefill and decode throughput:
 ```bash
 ./scripts/benchmark.sh ./models/Llama-3.2-1B [build_dir]
@@ -728,6 +769,7 @@ Done:
 - **Fused RMSNorm and residual adds** (see [Fused RMSNorm and residual adds](#fused-rmsnorm-and-residual-adds)): RMSNorm in the prologue of the GEMV that consumes it, residual add in the epilogue of the GEMV that produces it, bit-identical. 196 → 131 kernels per decode step; +3.7% decode at 1000 tokens.
 - **QKV split and RoPE in the GEMV epilogue** (see [QKV split and RoPE in the GEMV epilogue](#qkv-split-and-rope-in-the-gemv-epilogue)): one 64-column GEMV block is one head, so it rotates Q/K itself and writes Q, K and V to their destinations, bit-identical. 131 → 83 kernels per decode step; +1.6% decode at 1000 tokens.
 - **Block-tiled mma.sync prefill GEMM** (see [Prefill GEMM](#prefill-gemm)): shared-memory tiles reused by 8 warps, 3-stage cp.async, swizzled `ldmatrix`, `mma.sync`. 13–15 → 70–78 TFLOPS; 2K-token prefill ~236 → ~55 ms.
+- **Prefill GEMM block order** (see [Prefill GEMM block order](#prefill-gemm-block-order)): row tiles of one column strip run together, so B is read from DRAM about once. gate/up 2.65 → 1.52 ms; 2K-token prefill ~78 → ~60 ms.
 
 Not implemented yet, in the order the measurements suggest:
 

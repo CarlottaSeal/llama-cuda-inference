@@ -303,7 +303,7 @@ gemm_mma_kernel(half* __restrict__ C, const half* __restrict__ A, const half* __
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int wm = warp >> 2, wn = warp & 3;         // 2 × 4 warps, 64 × 32 each
-    const int bm = blockIdx.y * MG_BM, bn = blockIdx.x * MG_BN;
+    const int bm = blockIdx.x * MG_BM, bn = blockIdx.y * MG_BN;
     const int ktiles = K / MG_BK;
 
     auto load = [&](int stage, int kt) {
@@ -391,7 +391,7 @@ void launch_gemm_mma(half* C, const half* A, const half* B, int M, int N, int K)
         CUDA_CHECK(cudaFuncSetAttribute(gemm_mma_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
         configured = true;
     }
-    dim3 grid(N / MG_BN, cdiv(M, MG_BM));
+    dim3 grid(cdiv(M, MG_BM), N / MG_BN);
     gemm_mma_kernel<<<grid, MG_THREADS, MG_SMEM_BYTES>>>(C, A, B, M, N, K);
 }
 
