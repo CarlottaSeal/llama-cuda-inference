@@ -926,6 +926,8 @@ bool test_gemm_mma() {
     // C is exactly M*N so compute-sanitizer flags any overrun.
     const int shapes[][3] = {  // {M, N, K}
         {1, 128, 32}, {7, 256, 64}, {128, 128, 96}, {130, 384, 2048}, {65, 256, 8192}, {300, 640, 1024},
+        // stream-K: tiles split across blocks, and whole waves plus a split tail
+        {300, 2048, 2048}, {2002, 2560, 512}, {1027, 3072, 1024},
     };
     double worst = 0;
     for (const auto& s : shapes) {
@@ -954,9 +956,13 @@ bool test_gemm_mma() {
         TEST_ASSERT(gemm_mma_supported(d_C, d_A, d_B, M, N, K), "mma GEMM should support this shape");
         launch_gemm_mma(d_C, d_A, d_B, M, N, K);
         CUDA_CHECK(cudaDeviceSynchronize());
-        std::vector<half> hC((size_t)M * N);
+        std::vector<half> hC((size_t)M * N), hC2((size_t)M * N);
         CUDA_CHECK(cudaMemcpy(hC.data(), d_C, hC.size() * sizeof(half), cudaMemcpyDeviceToHost));
+        // Split tiles are summed in a fixed order, so a second run is bit-identical
+        launch_gemm_mma(d_C, d_A, d_B, M, N, K);
+        CUDA_CHECK(cudaMemcpy(hC2.data(), d_C, hC2.size() * sizeof(half), cudaMemcpyDeviceToHost));
         cudaFree(d_A); cudaFree(d_B); cudaFree(d_C);
+        TEST_ASSERT(memcmp(hC.data(), hC2.data(), hC.size() * sizeof(half)) == 0, "mma GEMM not deterministic");
 
         // FP32 accumulation, one FP16 rounding at the end
         for (size_t i = 0; i < hC.size(); i++) {

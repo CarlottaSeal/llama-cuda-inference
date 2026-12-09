@@ -67,5 +67,9 @@ target_link_libraries(llama_inference llama_kernels llama_model)
 add_executable(test_kernels tests/test_kernels.cu)
 target_link_libraries(test_kernels llama_kernels)
 
+# ---- Prefill GEMM timing, stream-K off vs on ----
+add_executable(bench_gemm tests/bench_gemm.cu)
+target_link_libraries(bench_gemm llama_kernels)
+
 # ---- Tokenizer check against HF ids (scripts/check_tokenizer.py drives it) ----
 add_executable(tokenizer_check tests/tokenizer_check.cpp src/model/tokenizer.cpp)

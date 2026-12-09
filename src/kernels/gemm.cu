@@ -146,6 +146,7 @@ void launch_gemm_tiled(half* C, const half* A, const half* B,
 
 #include <mma.h>
 #include <cstdint>
+#include <algorithm>
 using namespace nvcuda;
 
 constexpr int WMMA_M = 16;
@@ -283,6 +284,8 @@ void launch_gemm_wmma(half* C, const half* A, const half* B,
 //      silu_mul_interleaved.
 //  Needs K % 32 == 0, N % 128 == 0 and 16-byte aligned A/B/C; rows past M are
 //  zero-filled on load and masked on store.
+//  When the tiles leave the last wave partly empty, those tiles are split
+//  along k over all slots (stream-K, see plan_stream_k).
 // ============================================================
 
 #include "kernels/mma_ptx.cuh"
@@ -304,19 +307,13 @@ __device__ __forceinline__ int a_off(int r, int c) { return r * MG_BK + ((c ^ (r
 // B tile row = 128 halves = 16 chunks: the low 3 bits of the chunk index are XORed with r % 8
 __device__ __forceinline__ int b_off(int r, int c) { return r * MG_BN + (((c ^ r) & 7) | (c & 8)) * 8; }
 
-template <int EPI>
-__global__ void __launch_bounds__(MG_THREADS, 2)
-gemm_mma_kernel(half* __restrict__ C, const half* __restrict__ A, const half* __restrict__ B,
-                int M, int N, int K) {
+// Accumulates k-tiles [kb, ke) of the C tile at (bm, bn) into acc
+__device__ __forceinline__ void mg_mainloop(float (&acc)[4][4][4], half* sA, half* sB,
+                                            const half* __restrict__ A, const half* __restrict__ B,
+                                            int M, int N, int K, int bm, int bn, int kb, int ke) {
     using namespace fa;
-    extern __shared__ __align__(128) half mg_smem[];
-    half* sA = mg_smem;                              // [STAGES][BM*BK]
-    half* sB = mg_smem + MG_STAGES * MG_A_HALVES;    // [STAGES][BK*BN]
-
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int wm = warp >> 2, wn = warp & 3;         // 2 × 4 warps, 64 × 32 each
-    const int bm = blockIdx.x * MG_BM, bn = blockIdx.y * MG_BN;
-    const int ktiles = K / MG_BK;
 
     auto load = [&](int stage, int kt) {
         half* a = sA + stage * MG_A_HALVES;
@@ -335,23 +332,23 @@ gemm_mma_kernel(half* __restrict__ C, const half* __restrict__ A, const half* __
         }
     };
 
-    float acc[4][4][4] = {};
-
+    __syncthreads();                      // the previous segment's warps are out of shared memory
 #pragma unroll
     for (int s = 0; s < MG_STAGES - 1; s++) {
-        if (s < ktiles) load(s, s);
+        if (kb + s < ke) load(s, kb + s);
         cp_async_commit();
     }
 
-    for (int kt = 0; kt < ktiles; kt++) {
+    for (int kt = kb; kt < ke; kt++) {
+        const int st = (kt - kb) % MG_STAGES;
         cp_async_wait<MG_STAGES - 2>();   // k-tile kt has landed
         __syncthreads();                  // ...for every thread, and stage kt-1 is free
         int nt = kt + MG_STAGES - 1;
-        if (nt < ktiles) load(nt % MG_STAGES, nt);
+        if (nt < ke) load((nt - kb) % MG_STAGES, nt);
         cp_async_commit();
 
-        const half* a = sA + (kt % MG_STAGES) * MG_A_HALVES;
-        const half* b = sB + (kt % MG_STAGES) * MG_B_HALVES;
+        const half* a = sA + st * MG_A_HALVES;
+        const half* b = sB + st * MG_B_HALVES;
 #pragma unroll
         for (int kk = 0; kk < MG_BK; kk += 16) {
             uint32_t af[4][4], bf[4][2];
@@ -373,12 +370,20 @@ gemm_mma_kernel(half* __restrict__ C, const half* __restrict__ A, const half* __
                     mma16816(acc[mi][ni], af[mi], bf[ni][0], bf[ni][1]);
         }
     }
+    cp_async_wait<0>();
+}
+
+template <int EPI>
+__device__ __forceinline__ void mg_epilogue(const float (&acc)[4][4][4], half* smem, half* __restrict__ C,
+                                            int M, int N, int bm, int bn) {
+    using namespace fa;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = warp >> 2, wn = warp & 3;
 
     // Stage the tile as FP16. m16n8 accumulator: c0,c1 at (lane/4, 2·(lane%4) + {0,1}),
     // c2,c3 eight rows down
-    cp_async_wait<0>();
     __syncthreads();                      // every warp is done reading the pipeline buffers
-    half* ct = mg_smem;                   // [BM][CT_STRIDE]
+    half* ct = smem;                      // [BM][CT_STRIDE]
 #pragma unroll
     for (int mi = 0; mi < 4; mi++) {
         int r = wm * 64 + mi * 16 + (lane >> 2);
@@ -434,11 +439,132 @@ gemm_mma_kernel(half* __restrict__ C, const half* __restrict__ A, const half* __
     }
 }
 
+// Stream-K schedule. Tiles [0, dp_tiles) get a block each. The remaining sk_tiles·ktiles
+// k-iterations are cut into sk_blocks contiguous, equal ranges; block g owns
+// [g·total/sk_blocks, (g+1)·total/sk_blocks). A range is contiguous, so only the first and
+// the last tile a block touches can be partial: each block has two FP32 partial slots.
+struct StreamK {
+    int dp_tiles, sk_tiles, sk_blocks;
+    float* partials;   // [sk_blocks][2][64 per thread][MG_THREADS]
+    int* arrived;      // [sk_tiles], zero between launches
+};
+
+__device__ __forceinline__ long long sk_begin(int g, long long total, int blocks) {
+    return (long long)g * total / blocks;
+}
+
+// Block whose range holds k-iteration i
+__device__ __forceinline__ int sk_owner(long long i, long long total, int blocks) {
+    int g = (int)(i * blocks / total);
+    while (g + 1 < blocks && sk_begin(g + 1, total, blocks) <= i) g++;
+    while (sk_begin(g, total, blocks) > i) g--;
+    return g;
+}
+
+template <int EPI>
+__global__ void __launch_bounds__(MG_THREADS, 2)
+gemm_mma_kernel(half* __restrict__ C, const half* __restrict__ A, const half* __restrict__ B,
+                int M, int N, int K, StreamK sk) {
+    extern __shared__ __align__(128) half mg_smem[];
+    __shared__ int s_g0, s_g1;
+    half* sA = mg_smem;                              // [STAGES][BM*BK]
+    half* sB = mg_smem + MG_STAGES * MG_A_HALVES;    // [STAGES][BK*BN]
+
+    const int tid = threadIdx.x;
+    const int mtiles = cdiv(M, MG_BM), ktiles = K / MG_BK;
+    float acc[4][4][4] = {};
+
+    // A data-parallel block runs one segment covering its whole tile, so the
+    // mainloop and the epilogue are emitted once
+    const bool dp = (int)blockIdx.x < sk.dp_tiles;
+    const int g = blockIdx.x - sk.dp_tiles;
+    const long long total = (long long)sk.sk_tiles * ktiles;
+    long long it = dp ? 0 : sk_begin(g, total, sk.sk_blocks);
+    const long long end = dp ? ktiles : sk_begin(g + 1, total, sk.sk_blocks);
+    const int first = (int)(it / ktiles);
+    float* flat = &acc[0][0][0];
+
+    while (it < end) {
+        const int t = (int)(it / ktiles), kb = (int)(it - (long long)t * ktiles);
+        const int ke = (int)min((long long)ktiles, end - (long long)t * ktiles);
+        it = (long long)t * ktiles + ke;
+        const int tile = dp ? (int)blockIdx.x : sk.dp_tiles + t;
+        const int bm = (tile % mtiles) * MG_BM, bn = (tile / mtiles) * MG_BN;
+
+#pragma unroll
+        for (int e = 0; e < 64; e++) flat[e] = 0.0f;
+        mg_mainloop(acc, sA, sB, A, B, M, N, K, bm, bn, kb, ke);
+        if (kb != 0 || ke != ktiles) {
+            // Partial tile: park it, and the last block to arrive sums every part in block order
+            float* mine = sk.partials + (size_t)(2 * g + (t != first)) * 64 * MG_THREADS;
+#pragma unroll
+            for (int e = 0; e < 64; e++) mine[e * MG_THREADS + tid] = flat[e];
+            __threadfence();
+            __syncthreads();
+            if (tid == 0) {
+                int g0 = sk_owner((long long)t * ktiles, total, sk.sk_blocks);
+                int g1 = sk_owner((long long)(t + 1) * ktiles - 1, total, sk.sk_blocks);
+                bool last = atomicAdd(&sk.arrived[t], 1) == g1 - g0;
+                if (last) sk.arrived[t] = 0;
+                s_g0 = g0;
+                s_g1 = last ? g1 : -1;
+            }
+            __syncthreads();
+            const int g0 = s_g0, g1 = s_g1;
+            if (g1 < 0) continue;
+            __threadfence();
+
+#pragma unroll
+            for (int e = 0; e < 64; e++) flat[e] = 0.0f;
+            for (int gg = g0; gg <= g1; gg++) {
+                bool second = t != (int)(sk_begin(gg, total, sk.sk_blocks) / ktiles);
+                const float* part = sk.partials + (size_t)(2 * gg + second) * 64 * MG_THREADS;
+#pragma unroll
+                for (int e = 0; e < 64; e++) flat[e] += __ldcg(part + e * MG_THREADS + tid);
+            }
+        }
+        mg_epilogue<EPI>(acc, mg_smem, C, M, N, bm, bn);
+    }
+}
+
 }  // namespace
 
 bool gemm_mma_supported(const half* C, const half* A, const half* B, int M, int N, int K) {
     return M > 0 && K > 0 && K % MG_BK == 0 && N % MG_BN == 0 &&
            (uintptr_t)A % 16 == 0 && (uintptr_t)B % 16 == 0 && (uintptr_t)C % 16 == 0;
+}
+
+// What a split tile costs on top of its k-iterations (partial store, the
+// reducer's loads, a pipeline refill), in k-iterations
+constexpr int MG_SK_FIXUP_ITERS = 4;
+constexpr int MG_SK_MIN_ITERS = 8;
+
+static int mg_slots = 0;
+static float* mg_partials = nullptr;
+static int* mg_arrived = nullptr;
+static bool mg_stream_k = true;
+
+void set_gemm_mma_stream_k(bool on) { mg_stream_k = on; }
+
+// Hybrid schedule: full waves stay one block per tile, the tiles of the last,
+// partial wave are spread over the slots in segments of at least
+// MG_SK_MIN_ITERS k-iterations. Stream-K only when the model says it saves at
+// least 5%: below that the split costs more than it gains in practice.
+static StreamK plan_stream_k(int M, int N, int K) {
+    const int tiles = cdiv(M, MG_BM) * (N / MG_BN), kt = K / MG_BK;
+    StreamK sk{tiles, 0, 0, mg_partials, mg_arrived};
+    const int full = tiles / mg_slots, rem = tiles % mg_slots;
+    if (rem == 0 || !mg_stream_k) return sk;
+    const int sk_tiles = rem;
+    const int blocks = (int)std::min<long long>(mg_slots, std::max(1LL, (long long)sk_tiles * kt / MG_SK_MIN_ITERS));
+    long long dp_cost = (long long)(full + 1) * kt;
+    long long sk_cost = (long long)full * kt +
+                        ((long long)sk_tiles * kt + blocks - 1) / blocks + MG_SK_FIXUP_ITERS;
+    if (sk_cost * 20 > dp_cost * 19) return sk;
+    sk.dp_tiles = tiles - sk_tiles;
+    sk.sk_tiles = sk_tiles;
+    sk.sk_blocks = blocks;
+    return sk;
 }
 
 template <int EPI>
@@ -448,9 +574,19 @@ static void launch_gemm_mma_impl(half* C, const half* A, const half* B, int M, i
         CUDA_CHECK(cudaFuncSetAttribute(gemm_mma_kernel<EPI>, cudaFuncAttributeMaxDynamicSharedMemorySize, MG_SMEM_BYTES));
         CUDA_CHECK(cudaFuncSetAttribute(gemm_mma_kernel<EPI>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
         configured = true;
+        if (!mg_slots) {
+            int dev, sms, per_sm;
+            CUDA_CHECK(cudaGetDevice(&dev));
+            CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, gemm_mma_kernel<EPI>, MG_THREADS, MG_SMEM_BYTES));
+            mg_slots = sms * per_sm;
+            CUDA_CHECK(cudaMalloc(&mg_partials, (size_t)mg_slots * 2 * 64 * MG_THREADS * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&mg_arrived, (size_t)2 * mg_slots * sizeof(int)));
+            CUDA_CHECK(cudaMemset(mg_arrived, 0, (size_t)2 * mg_slots * sizeof(int)));
+        }
     }
-    dim3 grid(cdiv(M, MG_BM), N / MG_BN);
-    gemm_mma_kernel<EPI><<<grid, MG_THREADS, MG_SMEM_BYTES>>>(C, A, B, M, N, K);
+    StreamK sk = plan_stream_k(M, N, K);
+    gemm_mma_kernel<EPI><<<sk.dp_tiles + sk.sk_blocks, MG_THREADS, MG_SMEM_BYTES>>>(C, A, B, M, N, K, sk);
 }
 
 void launch_gemm_mma(half* C, const half* A, const half* B, int M, int N, int K) {

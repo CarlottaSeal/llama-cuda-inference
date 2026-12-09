@@ -21,7 +21,7 @@ QKV split and RoPE into fewer kernels (197 → 83 per step) added another ~7% (~
 1000 tokens). The large decode projections stream weights at 92–95% of
 DRAM bandwidth. Prefill attention runs on Tensor Cores (a port of the author's FlashAttention-lite
 v5), and the projections use a block-tiled `mma.sync` GEMM at 70–78 TFLOPS, so a 2K-token prefill
-takes ~54 ms, down from ~715 ms; see [Performance](#performance).
+takes ~53 ms, down from ~715 ms; see [Performance](#performance).
 
 ## Architecture
 
@@ -57,7 +57,7 @@ Every kernel is written from first principles. Three optimization levels for GEM
 | **GEMM Naive** | `gemm.cu` | 1 thread per output | O(MNK) global loads — the baseline |
 | **GEMM Tiled** | `gemm.cu` | 32×32 shmem tiles | 32× fewer global memory loads, collaborative loading |
 | **GEMM wmma** | `gemm.cu` | Tensor Core 16×16×16 | `nvcuda::wmma` fragments, 4×4 warp grid, FP16→FP32 accumulate (fallback for shapes the mma GEMM can't take) |
-| **GEMM mma.sync** | `gemm.cu` | 128×128 tile per block, 64×32 per warp | 3-stage cp.async pipeline, XOR-swizzled shmem, `ldmatrix` (+`.trans` for B), `mma.sync` m16n8k16 (prefill) |
+| **GEMM mma.sync** | `gemm.cu` | 128×128 tile per block, 64×32 per warp | 3-stage cp.async pipeline, XOR-swizzled shmem, `ldmatrix` (+`.trans` for B), `mma.sync` m16n8k16, stream-K tail (prefill) |
 | **Decode GEMV** | `gemm.cu` | 64 columns per block, split-K | 128-bit weight loads, block reduce, last-block split-K reduction (one launch, deterministic) |
 | **Attention Naive** | `attention.cu` | Materialize S matrix | 3-pass (QK^T → causal mask + softmax → SV), shmem for scores |
 | **Flash Attention** | `attention.cu` | Online softmax over KV tiles | KV tiles of 32, running (m, l, O) — O(head_dim) memory per block (prefill) |
@@ -206,6 +206,7 @@ llama-cuda-inference/
 │
 └── tests/
     ├── test_kernels.cu                 # Per-kernel unit tests with CPU reference
+    ├── bench_gemm.cu                   # Prefill GEMM timing, stream-K off vs on
     └── tokenizer_check.cpp             # Tokenizer cases with ids from HF
 ```
 
@@ -843,6 +844,68 @@ At 134 and 514 tokens the difference is within run-to-run noise. Generated text 
 `compute-sanitizer` memcheck, racecheck and synccheck report 0 errors on a 134-token prefill, and
 memcheck 0 errors on the tests.
 
+### Prefill GEMM tail (stream-K)
+
+The GEMM runs 2 blocks per SM, 140 slots on the 70 SMs. When the tile count isn't a multiple of
+140 the last wave is partly empty, and how empty depends on the prompt length: at M = 1027, o and
+down have 144 tiles, so the second wave is 4 tiles and the GPU is mostly idle for half the time.
+
+Now the tiles that fill whole waves still get one block each, and only the tiles of the last,
+partial wave are split. Their k-iterations are cut into equal contiguous ranges, one per block
+(at most 140 blocks, at least 8 k-iterations per range). A range can start and end inside a
+tile, so each block has two FP32 partial slots in a workspace. A block that finishes part of a
+tile writes its partial, bumps a per-tile counter, and the last one to arrive adds the parts in
+block order and runs the usual epilogue (plain, residual or SwiGLU). No block waits on another,
+so nothing depends on which blocks are resident, and the sum order is fixed, so the output is
+deterministic. Whole-wave tiles are bit-identical to before; split tiles differ only by FP32
+rounding of the sum.
+
+The host picks the schedule per launch from a cost model in k-iterations: data-parallel takes
+`ceil(T / 140)` waves; stream-K takes the full waves plus `ceil(rem · kt / blocks)` plus 4 for
+the fixup. Stream-K is used only when the model saves at least 5%.
+
+Two things went wrong on the way. The first version also split the last full wave, as in the
+stream-K paper; at M = 1500–2002 that made o and down 18–24% slower, likely because 140 blocks at
+staggered k offsets reuse L2 worse than blocks walking k together. It also inlined the mainloop
+twice (once for whole tiles, once for segments), and the kernel went from ~700 to ~2300 SASS
+instructions. With one loop for both, a whole tile being a single segment, qkv at M = 134 (48
+tiles, split the same way in both versions) went from 21% slower than before to 9% faster.
+
+Timing between processes moved by 5–10% (gate/up, whose B is 64 MB, by up to 20%), more than
+some of the effects. `bench_gemm` times each projection shape in one process, alternating
+stream-K off and on, 7 rounds of 20 launches, best round, per launch:
+
+| M | qkv | o | gate/up | down | all 4 × 16 layers |
+|---|---|---|---|---|---|
+| 134  | 59 → 49 µs | 61 → 39 µs | 209 → 209 µs | 230 → 109 µs | 8.94 → **6.49 ms** |
+| 514  | 108 → 100 µs | 109 → 72 µs | 509 → 474 µs | 431 → 251 µs | 18.50 → **14.35 ms** |
+| 1027 | 222 → 170 µs | 160 → 114 µs | 891 → 873 µs | 626 → 430 µs | 30.39 → **25.41 ms** |
+| 1500 | 260 → 215 µs | 162 → 155 µs | 1133 → 1114 µs | 629 → 575 µs | 34.93 → **32.95 ms** |
+| 2002 | 311 → 292 µs | 211 → 211 µs | 1514 → 1528 µs | 854 → 790 µs | 46.23 → **45.14 ms** |
+
+For gate/up at M = 134 and 1500, and o and gate/up at 2002, the model keeps one block per tile,
+so those cells are the same launch twice. gate/up moved by up to 20% between such identical runs
+in other sessions, so its numbers are noise either way.
+
+End to end, interleaved with `15a3dbf`, 3 runs per build, 3 s idle before each:
+
+| Prompt tokens | Before | After |
+|---|---|---|
+| 134  | 11.5–12.0 ms | **10.0–10.4 ms** |
+| 514  | 21.2–22.5 ms | **19.0–19.5 ms** |
+| 1027 | 35.3–35.9 ms | **29.5–30.7 ms** (−16%) |
+| 1996 | 55.9–56.5 ms | **53.1–53.7 ms** |
+
+Generated text matches HF `transformers` on both [Correctness](#correctness) prompts and on 50
+tokens after 134-, 514-, 1027-, 1500- and 1996-token prompts. 21/21 unit tests pass; the mma
+test adds shapes where every tile is split and where whole waves come before a split tail, and
+checks that two runs are bit-identical. `compute-sanitizer` memcheck, racecheck and synccheck
+report 0 errors on the tests and on a 158-token prefill.
+
+```bash
+./bench_gemm [M ...]   # default 134 514 1027 1500 2002
+```
+
 To sweep prefill and decode throughput:
 ```bash
 ./scripts/benchmark.sh ./models/Llama-3.2-1B [build_dir]
@@ -864,18 +927,17 @@ Done:
 - **Block-tiled mma.sync prefill GEMM** (see [Prefill GEMM](#prefill-gemm)): shared-memory tiles reused by 8 warps, 3-stage cp.async, swizzled `ldmatrix`, `mma.sync`. 13–15 → 70–78 TFLOPS; 2K-token prefill ~236 → ~55 ms.
 - **Prefill GEMM block order** (see [Prefill GEMM block order](#prefill-gemm-block-order)): row tiles of one column strip run together, so B is read from DRAM about once. gate/up 2.65 → 1.52 ms; 2K-token prefill ~78 → ~60 ms.
 - **Prefill GEMM epilogue** (see [Prefill GEMM epilogue](#prefill-gemm-epilogue)): tile staged in shared memory, 16-byte stores, residual add (o, down) and SwiGLU (gate/up) in the epilogue, bit-identical. 210 → 162 prefill kernels; 2K-token prefill ~58 → ~54 ms.
+- **Prefill GEMM tail** (see [Prefill GEMM tail (stream-K)](#prefill-gemm-tail-stream-k)): the tiles of a partial last wave are split along k over all slots, last-arriving block sums the parts in a fixed order. Prefill −16% at 1027 tokens, −12–13% at 134 and 514, −5% at 1996.
 
 Not implemented yet, in the order the measurements suggest:
 
 1. **Decode step** — a layer is now 5 kernels (QKV, attention, o, gate/up, down), and a step is 83. Idle time is down to ~119 µs (3.4%). The GEMVs take ~3.12 ms of the 3.35 ms of kernel time for 2.47 GB of weights (~790 GB/s, 88% of spec). What is left on this path is small: the RMSNorm prologue (~1–1.6 µs per fused GEMV, ~50 µs per step) could overlap with the first weight loads, and the GEMVs could move a few percent closer to bandwidth.
 
-2. **Prefill GEMM tail** — the GEMMs are ~87% of a 2K prefill and limited by the MMA pipe. o and down (16.5 ms of ~53) run 256 blocks on 140 slots at M = 2002, 1.83 waves, so ~9% of their slot time is idle; split-K or a stream-K schedule could recover up to ~1.5 ms. How many waves there are depends on the prompt length, so the gain varies with M.
+2. **KV Cache quantization** — Storing the KV cache in INT8/FP8 would halve its memory and allow longer sequences. Requires dequantize-on-the-fly in the attention kernel.
 
-3. **KV Cache quantization** — Storing the KV cache in INT8/FP8 would halve its memory and allow longer sequences. Requires dequantize-on-the-fly in the attention kernel.
+3. **PagedAttention** — The current contiguous KV cache wastes memory on short sequences. Paged allocation (vLLM-style) enables efficient batching of variable-length sequences.
 
-4. **PagedAttention** — The current contiguous KV cache wastes memory on short sequences. Paged allocation (vLLM-style) enables efficient batching of variable-length sequences.
-
-5. **Speculative decoding** — A smaller draft model proposes tokens, and the full model verifies them in parallel. Reported to give 2–3× effective decode speedup.
+4. **Speculative decoding** — A smaller draft model proposes tokens, and the full model verifies them in parallel. Reported to give 2–3× effective decode speedup.
 
 ## Limitations
 

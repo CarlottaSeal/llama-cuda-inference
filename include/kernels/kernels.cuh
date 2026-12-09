@@ -41,6 +41,8 @@ bool gemm_mma_supported(const half* C, const half* A, const half* B, int M, int 
 void launch_gemm_mma(half* C, const half* A, const half* B, int M, int N, int K);
 // C[M,N] += A × B, rounded like launch_gemm_mma into a buffer + launch_residual_add.
 void launch_gemm_mma_residual(half* C, const half* A, const half* B, int M, int N, int K);
+// Stream-K for the partial last wave (on by default); off = one block per tile, for A/B timing
+void set_gemm_mma_stream_k(bool on);
 // Decode GEMV: y[N] = x[K] × W[K,N] (row-major W). Needs N % 8 == 0.
 // With norm_w, x is first replaced by RMSNorm(x) * norm_w (same result as
 // launch_rmsnorm into a buffer); needs gemv_norm_supported(K).
