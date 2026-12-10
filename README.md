@@ -958,7 +958,12 @@ Done:
 
 Not implemented yet, in the order the measurements suggest:
 
-1. **Decode step** — a layer is now 5 kernels (QKV, attention, o, gate/up, down), and a step is 83. Idle time is down to ~119 µs (3.4%). The GEMVs take ~3.12 ms of the 3.35 ms of kernel time for 2.47 GB of weights (~790 GB/s, 88% of spec). What is left on this path is small: the RMSNorm prologue (~1–1.6 µs per fused GEMV, ~50 µs per step) could overlap with the first weight loads, and the GEMVs could move a few percent closer to bandwidth.
+1. **Decode step** — a layer is now 5 kernels (QKV, attention, o, gate/up, down), and a step is 83. In nsys (graph node trace, steps 101–999 of a 1000-token run) a step spans ~3.28 ms, of which ~28 µs is idle, and the GEMVs take ~3.12 ms for 2.47 GB of weights (~790 GB/s). Each GEMV is already as fast as a plain sequential-read kernel over the same number of bytes: QKV reads 12.6 MB in 18.4 µs and a plain read of 12 MB also takes 18.4 µs, gate/up reads 67 MB in 83.9 µs against 83.4 µs for 64 MB, and the LM head reaches 829 GB/s where the plain read tops out at ~830. What is left is the ramp-up of the small GEMVs (8–13 MB run at 640–680 GB/s), ~150 µs per step at most. Three tries did not move it:
+   - Programmatic dependent launch (each GEMV launched early, waiting on `griddepcontrol.wait`): step span 3.28 → 3.29 ms. There is almost no idle time left to hide.
+   - The same plus an L2 prefetch of each block's weight rows before the wait: decode ~282 → ~238 tok/s.
+   - Loading the first 4 weight rows per thread into registers before the RMSNorm prologue: step span 3.28 → 3.30 ms in nsys, and +0.6% end to end over 6 interleaved runs, within run-to-run spread.
+
+   Removing the ramp would take a persistent kernel that streams a whole layer's weights in one launch, for at most ~4%.
 
 2. **KV Cache quantization** — INT8/FP8 K/V would halve the cache and the bytes decode attention reads. Measured, the gain here is small: at kv_len ~1900 decode attention is ~12.8 µs per layer, ~5% of a step, and runs at ~300 GB/s, so it is not limited by bytes yet; the whole cache at 2048 positions is 64 MB. It would also end the token-for-token match with HF. Worth it with longer contexts or batching.
 
