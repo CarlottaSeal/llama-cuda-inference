@@ -120,16 +120,21 @@ public:
     // in order, the first from its prefill; returning false ends that sequence, which also
     // ends after max_new[i] tokens. Every sequence gets the tokens it would get decoded alone.
     // refill = false is static batching for comparison: prompts are admitted only once
-    // every row has ended.
+    // every row has ended. With prefix_cache, a prompt's full KV pages stay cached after it
+    // ends, and a later prompt with the same leading tokens shares them and prefills only
+    // the rest (see PagePool in inference.cu).
     struct BatchStats {
         int steps = 0;          // batched steps run
         int row_steps = 0;      // sum over steps of the rows in the step
-        int peak_pages = 0;     // most KV pages in use at once
+        int peak_pages = 0;     // most KV pages held by sequences at once
+        int prefill_tokens = 0; // prompt tokens prefilled
+        int cached_tokens = 0;  // prompt tokens whose K/V came from cached pages
         double prefill_ms = 0;  // host time in admissions (prefill + first token)
     };
     BatchStats generate_batch(const LlamaWeights& weights, const std::vector<std::vector<int>>& prompts,
                               const std::vector<int>& max_new, int max_rows,
-                              const std::function<bool(int, int)>& on_token, bool refill = true);
+                              const std::function<bool(int, int)>& on_token, bool refill = true,
+                              bool prefix_cache = true);
     bool prepare_batch_graph(const LlamaWeights& weights, int nb) { return use_graph_ && batch_graph_ready(weights, nb); }
 
 private:

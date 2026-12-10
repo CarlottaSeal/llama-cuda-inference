@@ -127,6 +127,9 @@ int main(int argc, char** argv) {
     engine.set_use_flash(true);
     engine.set_use_wmma(true);
     // LLAMA_NO_GRAPH=1 launches every decode kernel individually (for A/B runs and profiling)
+    // LLAMA_NO_STREAM_K=1: prefill GEMMs without stream-K, whose split depends on the row count
+    const char* no_sk = getenv("LLAMA_NO_STREAM_K");
+    if (no_sk && no_sk[0] == '1') set_gemm_mma_stream_k(false);
     const char* no_graph = getenv("LLAMA_NO_GRAPH");
     engine.set_use_graph(!(no_graph && no_graph[0] == '1'));
     {
@@ -207,7 +210,8 @@ int main(int argc, char** argv) {
 //  to the next prompt. A line "N<tab>prompt" caps that prompt at N
 //  new tokens (default max_tokens). kv_pages sizes the KV pool
 //  (default: rows · max_seq positions). LLAMA_STATIC_BATCH=1 admits
-//  prompts only when every row has ended, for comparison.
+//  prompts only when every row has ended, for comparison;
+//  LLAMA_NO_PREFIX_CACHE=1 turns off sharing of cached prompt pages.
 // ============================================================
 static int run_batch(const std::string& model_dir, const std::string& path, int max_new_tokens,
                      int rows, int kv_pages) {
@@ -234,6 +238,8 @@ static int run_batch(const std::string& model_dir, const std::string& path, int 
     if (n < 1) { fprintf(stderr, "No prompts in %s\n", path.c_str()); return 1; }
     const char* static_batch = getenv("LLAMA_STATIC_BATCH");
     const bool refill = !(static_batch && static_batch[0] == '1');
+    const char* no_prefix = getenv("LLAMA_NO_PREFIX_CACHE");
+    const bool prefix_cache = !(no_prefix && no_prefix[0] == '1');
     if (rows <= 0) rows = std::min(n, MAX_DECODE_BATCH);
     if (rows > MAX_DECODE_BATCH) { fprintf(stderr, "rows must be 1..%d\n", MAX_DECODE_BATCH); return 1; }
 
@@ -269,6 +275,9 @@ static int run_batch(const std::string& model_dir, const std::string& path, int 
 
     LlamaInference engine;
     if (!engine.init(longest + max_new_tokens, rows, kv_pages)) return 1;
+    // LLAMA_NO_STREAM_K=1: prefill GEMMs without stream-K, whose split depends on the row count
+    const char* no_sk = getenv("LLAMA_NO_STREAM_K");
+    if (no_sk && no_sk[0] == '1') set_gemm_mma_stream_k(false);
     const char* no_graph = getenv("LLAMA_NO_GRAPH");
     engine.set_use_graph(!(no_graph && no_graph[0] == '1'));
     bool graphs = true;
@@ -283,7 +292,7 @@ static int run_batch(const std::string& model_dir, const std::string& path, int 
             if (token == tokenizer.eos_id()) { eos[i] = true; return false; }
             gen[i].push_back(token);
             return true;
-        }, refill);
+        }, refill, prefix_cache);
     double total_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
     double decode_ms = total_ms - st.prefill_ms;
 
@@ -296,7 +305,8 @@ static int run_batch(const std::string& model_dir, const std::string& path, int 
         total += (int)gen[i].size();
     }
     printf("=== Performance (%d prompts, %d rows, %s batching) ===\n", n, rows, refill ? "continuous" : "static");
-    printf("Prefill:  %.1f ms for %d prompts\n", st.prefill_ms, n);
+    printf("Prefill:  %.1f ms for %d prompts, %d tokens prefilled, %d from cached pages%s\n", st.prefill_ms, n,
+           st.prefill_tokens, st.cached_tokens, prefix_cache ? "" : " (prefix cache off)");
     printf("Decode:   %d steps in %.1f ms = %.1f steps/s, %.2f rows per step\n", st.steps, decode_ms,
            st.steps / (decode_ms / 1000.0), st.steps ? (double)st.row_steps / st.steps : 0.0);
     printf("KV pool:  peak %d of %d pages (%d positions each)\n", st.peak_pages, engine.kv_pages(), KV_PAGE);

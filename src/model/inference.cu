@@ -26,6 +26,8 @@
 #include <cfloat>
 #include <cmath>
 #include <algorithm>
+#include <array>
+#include <map>
 #include <chrono>
 
 // ============================================================
@@ -567,6 +569,139 @@ void LlamaInference::graph_decode_finish(int pos, int steps) {
 }
 
 // ============================================================
+//  KV page pool with prefix caching (host side)
+//
+//  Every page has a reference count, one per sequence using it. A
+//  full page of a prompt is registered under (parent page, its 32
+//  tokens), so a page is found again only through the same chain of
+//  pages, i.e. the same prefix. A cached page whose count drops to 0
+//  stays cached until a page is needed and none is free; then the
+//  least recently used one is evicted along with the pages cached
+//  under it (a sequence holding a page holds its whole chain, so
+//  those are unused too).
+// ============================================================
+
+namespace {
+
+struct PageKey {
+    int parent;                          // previous page of the prefix, -1 for the first
+    std::array<int, KV_PAGE> tokens;
+    bool operator<(const PageKey& o) const {
+        return parent != o.parent ? parent < o.parent : tokens < o.tokens;
+    }
+};
+
+class PagePool {
+public:
+    PagePool(int pages, bool caching)
+        : caching_(caching), ref_(pages, 0), last_use_(pages, 0), key_(pages), cached_(pages, false),
+          children_(pages) {
+        for (int p = pages - 1; p >= 0; p--) free_.push_back(p);
+    }
+
+    // Longest chain of cached pages that covers a prefix of the first max_tokens tokens.
+    // Takes a reference on each.
+    std::vector<int> match(const std::vector<int>& tokens, int max_tokens) {
+        std::vector<int> pages;
+        if (!caching_) return pages;
+        PageKey k{-1, {}};
+        for (int i = 0; (i + 1) * KV_PAGE <= max_tokens; i++) {
+            std::copy(tokens.begin() + i * KV_PAGE, tokens.begin() + (i + 1) * KV_PAGE, k.tokens.begin());
+            auto it = map_.find(k);
+            if (it == map_.end()) break;
+            pages.push_back(it->second);
+            k.parent = it->second;
+        }
+        for (int p : pages) {
+            if (ref_[p]++ == 0) held_++;
+            last_use_[p] = ++clock_;
+        }
+        return pages;
+    }
+
+    // Pages that alloc could hand out right now
+    int available() const {
+        int n = (int)free_.size();
+        for (size_t p = 0; p < ref_.size(); p++) n += cached_[p] && ref_[p] == 0;
+        return n;
+    }
+
+    int alloc() {
+        if (free_.empty()) evict_lru();
+        int p = free_.back();
+        free_.pop_back();
+        ref_[p] = 1;
+        held_++;
+        return p;
+    }
+
+    // Register the sequence's full prompt pages [0, full) so later prompts can share them
+    void publish(const std::vector<int>& tokens, const std::vector<int>& pages, int full) {
+        if (!caching_) return;
+        PageKey k{-1, {}};
+        for (int i = 0; i < full; i++) {
+            const int p = pages[i];
+            std::copy(tokens.begin() + i * KV_PAGE, tokens.begin() + (i + 1) * KV_PAGE, k.tokens.begin());
+            auto it = map_.find(k);
+            if (it == map_.end()) {
+                map_.emplace(k, p);
+                key_[p] = k;
+                cached_[p] = true;
+                if (k.parent >= 0) children_[k.parent].push_back(p);
+            } else if (it->second != p) {
+                return;  // same content already cached under another page: the chain stops here
+            }
+            k.parent = p;
+        }
+    }
+
+    void release(const std::vector<int>& pages) {
+        for (int p : pages)
+            if (--ref_[p] == 0) {
+                held_--;
+                if (cached_[p]) last_use_[p] = ++clock_;
+                else            free_.push_back(p);
+            }
+    }
+
+    int held() const { return held_; }   // pages some sequence holds
+
+private:
+    void evict_lru() {
+        int victim = -1;
+        for (size_t p = 0; p < ref_.size(); p++)
+            if (cached_[p] && ref_[p] == 0 && (victim < 0 || last_use_[p] < last_use_[victim])) victim = (int)p;
+        if (victim < 0) { fprintf(stderr, "PagePool: out of KV pages\n"); exit(1); }
+        uncache(victim);
+    }
+
+    void uncache(int p) {
+        std::vector<int> kids;
+        kids.swap(children_[p]);
+        for (int c : kids) uncache(c);
+        map_.erase(key_[p]);
+        if (key_[p].parent >= 0) {
+            auto& sib = children_[key_[p].parent];
+            sib.erase(std::remove(sib.begin(), sib.end(), p), sib.end());
+        }
+        cached_[p] = false;
+        free_.push_back(p);
+    }
+
+    bool caching_;
+    std::vector<int> free_, ref_;
+    std::vector<unsigned long long> last_use_;
+    std::vector<PageKey> key_;
+    std::vector<bool> cached_;
+    std::vector<std::vector<int>> children_;
+    std::map<PageKey, int> map_;
+    unsigned long long clock_ = 0;
+    int held_ = 0;
+};
+
+}  // namespace
+
+// ============================================================
 //  Batched decode (continuous batching)
 //
 //  Each batched row is one sequence: its position d_pos[b], its
@@ -628,7 +763,7 @@ const int* LlamaInference::batch_wait(int k) {
 
 LlamaInference::BatchStats LlamaInference::generate_batch(
         const LlamaWeights& weights, const std::vector<std::vector<int>>& prompts, const std::vector<int>& max_new,
-        int max_rows, const std::function<bool(int, int)>& on_token, bool refill) {
+        int max_rows, const std::function<bool(int, int)>& on_token, bool refill, bool prefix_cache) {
     if (max_rows < 1 || max_rows > max_batch_ || !batch_supported()) {
         fprintf(stderr, "generate_batch: max_rows must be 1..%d (init max_batch) on the fused decode path\n",
                 max_batch_);
@@ -644,8 +779,7 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
         std::vector<int> pages;
     };
     std::vector<Row> rows;
-    std::vector<int> free_pages;
-    for (int p = kv_pages_ - 1; p >= 0; p--) free_pages.push_back(p);
+    PagePool pool(kv_pages_, prefix_cache);
     BatchStats st;
     int next = 0;
     const int n = (int)prompts.size();
@@ -662,29 +796,37 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
                 next++;
                 continue;
             }
-            const int need = cdiv(len + budget, KV_PAGE);
-            if ((int)free_pages.size() < need) {
+            // Cached pages of the prompt's prefix are shared; at least the last prompt token
+            // is prefilled, for the logits of the first new token
+            std::vector<int> shared = pool.match(p, len - 1);
+            const int reused = (int)shared.size() * KV_PAGE;
+            const int need = cdiv(len + budget, KV_PAGE) - (int)shared.size();
+            if (pool.available() < need) {
+                pool.release(shared);
                 if (rows.empty()) {
                     fprintf(stderr, "generate_batch: prompt %d needs %d KV pages, the pool has %d\n", next, need, kv_pages_);
                     exit(1);
                 }
                 return;
             }
-            Row r{next++, len, 0, budget, {}};
-            for (int i = 0; i < need; i++) { r.pages.push_back(free_pages.back()); free_pages.pop_back(); }
-            st.peak_pages = std::max(st.peak_pages, kv_pages_ - (int)free_pages.size());
+            Row r{next++, len, 0, budget, std::move(shared)};
+            for (int i = 0; i < need; i++) r.pages.push_back(pool.alloc());
+            st.peak_pages = std::max(st.peak_pages, pool.held());
+            st.cached_tokens += reused;
+            st.prefill_tokens += len - reused;
 
             auto t0 = std::chrono::high_resolution_clock::now();
             int* d_row = buf_.d_pages + rows.size() * page_stride_;
-            CUDA_CHECK(cudaMemcpy(d_row, r.pages.data(), need * sizeof(int), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_row, r.pages.data(), r.pages.size() * sizeof(int), cudaMemcpyHostToDevice));
             set_tokens(p.data(), len, 0);
-            forward_impl(weights, len, 0, nullptr, 1, d_row);
+            forward_impl(weights, len - reused, reused, nullptr, 1, d_row);
             r.tok = sample_greedy(1);
+            pool.publish(p, r.pages, len / KV_PAGE);
             st.prefill_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
 
             r.left--;
             if (!on_token(r.seq, r.tok)) r.left = 0;
-            if (r.left == 0) free_pages.insert(free_pages.end(), r.pages.rbegin(), r.pages.rend());
+            if (r.left == 0) pool.release(r.pages);
             else             rows.push_back(std::move(r));
         }
     };
@@ -739,7 +881,7 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
         // Free the ended rows' pages; the rest keep their order
         std::vector<Row> keep;
         for (Row& r : rows) {
-            if (r.left == 0) free_pages.insert(free_pages.end(), r.pages.rbegin(), r.pages.rend());
+            if (r.left == 0) pool.release(r.pages);
             else             keep.push_back(std::move(r));
         }
         rows.swap(keep);

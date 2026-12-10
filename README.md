@@ -28,7 +28,9 @@ tok/s together (6.3× one sequence), and each one's output is identical to runni
 [Batched decode](#batched-decode). The KV cache is paged and batch mode is continuous: a
 finished sequence's row and pages go to the next prompt, 1.43× the throughput of static batches
 on a workload with mixed output lengths; see
-[Paged KV cache and continuous batching](#paged-kv-cache-and-continuous-batching).
+[Paged KV cache and continuous batching](#paged-kv-cache-and-continuous-batching). Prompts that
+start with the same tokens share their cached KV pages and prefill only the rest; see
+[Prefix caching](#prefix-caching).
 
 ## Architecture
 
@@ -311,7 +313,7 @@ kv_cache_k[layer]: [kv_pages, 32, num_kv_heads × head_dim]
 kv_cache_v[layer]: [kv_pages, 32, num_kv_heads × head_dim]
 d_pages:           [max_batch, max_seq_len / 32]   page table of the batched rows
 ```
-Separate K/V per layer. A single prompt uses the first `max_seq_len` positions of the pool as one contiguous cache: during prefill, positions `[0, seq_len)` are filled; during decode, position `[kv_len]` is appended; the attention kernel reads `[0, kv_len)`. In batch mode each sequence's positions live in its own pages, listed in its row of the page table; see [Paged KV cache and continuous batching](#paged-kv-cache-and-continuous-batching).
+Separate K/V per layer. A single prompt uses the first `max_seq_len` positions of the pool as one contiguous cache: during prefill, positions `[0, seq_len)` are filled; during decode, position `[kv_len]` is appended; the attention kernel reads `[0, kv_len)`. In batch mode each sequence's positions live in pages listed in its row of the page table; full prompt pages can be shared between sequences with the same prefix. See [Paged KV cache and continuous batching](#paged-kv-cache-and-continuous-batching) and [Prefix caching](#prefix-caching).
 
 ### Hand-Written JSON Parser
 Both safetensors headers and tokenizer.json use a minimal hand-written JSON parser. This avoids the nlohmann/json dependency (300K+ lines) for parsing two specific, well-defined JSON structures.
@@ -1100,6 +1102,62 @@ preemption, so a sequence can never run out mid-decode); a prefill runs alone be
 so the other rows wait for it (211 ms of prefill in the 3.9 s run); and the pipeline is drained
 whenever a row ends or joins.
 
+### Prefix caching
+
+Requests often start with the same text, such as a system prompt. With pages, a sequence can
+point at pages another sequence already filled, so the shared part is prefilled once.
+
+- **What is cached.** When a prompt has been prefilled, its full pages (32 positions each) are
+  registered under (previous page, the page's 32 tokens), so a page is found again only through
+  the same chain of pages: the same tokens from position 0. Pages holding generated tokens, and
+  the prompt's last partial page, stay private, so a cached page is never written again.
+- **Admission.** A new prompt walks the chain as far as its full pages match, up to its
+  second-to-last token, takes a reference on each matched page, and prefills only the rest:
+  the forward pass gathers the cached rows into the staging rows, computes positions
+  `[matched, len)` as a prefill with a start offset, and copies the new rows into its own pages.
+- **Lifetime.** Each page has a reference count, one per sequence using it. A cached page whose
+  count drops to 0 stays cached; when a page is needed and none is free, the least recently used
+  unreferenced cached page is evicted, with the pages cached under it. A sequence that holds a
+  page holds its whole chain, so those are unreferenced too.
+- Host side only (`PagePool` in `inference.cu`); no kernel changed. `LLAMA_NO_PREFIX_CACHE=1`
+  turns it off.
+
+Workload: 32 questions after the same system prompt (prompts of 461–468 tokens, the first 448 of
+them, 14 pages, shared), each with a token budget drawn from 16 to 128 (fixed seed, 2550 generated), 8 rows, 3 interleaved
+runs each:
+
+| | prefix cache off | prefix cache on |
+|---|---|---|
+| prompt tokens prefilled | 14843 | 955 (13888 from cached pages) |
+| prefill, 32 prompts | 460.6–463.3 ms | 201.8–204.4 ms |
+| total tok/s (incl. prefill) | 1293–1302 | 1452–1514 |
+| peak KV pages held | 148 | 50 |
+
+Only 6.4% of the prompt tokens are computed, but prefill time drops by 56%, not 94%: a prefill
+of any length reads all 2.47 GB of weights once, ~3 ms here, so a 13–20-token suffix costs about as
+much as a decode step plus the attention over the cached rows (~6.3 ms per prompt including the
+first token, against ~14.4 ms for the whole prompt). Decode is unchanged, and it is most of this
+run, so the end-to-end gain is 14%.
+
+**Is the output unchanged?** Not always, and the cache is not the reason. With the cache, 30 of
+the 32 sequences match running alone; the other two diverge after 60 and 254 characters. With
+`LLAMA_NO_STREAM_K=1` (prefill GEMMs without stream-K) all 32 match, and the solo runs give the
+same text with stream-K on and off. Stream-K splits the K loop of the partial last wave, and which tiles get
+split depends on the number of rows M. A 16-row suffix prefill and a 465-row full prefill sum
+some outputs in a different order, the last bits differ, and a few greedy steps later that can
+flip a token. The same holds in any engine whose kernel choice depends on batch shape; the
+output is batch-invariant only if every kernel's reduction order is independent of M, which
+stream-K's partial-wave split is not. Turning stream-K off here makes the cached prefill take
+~304 ms instead of ~203 ms (the small suffix GEMMs are mostly partial waves), so it stays on.
+
+With stream-K off, every sequence matches running alone in these runs: the 32-question workload
+at 8 rows; and the same questions as four blocks of 8 alternating between two system prompts at
+2 and 8 rows (pools of 40, 60, 152 and 400 pages) and at 1 row with pools of 400, 24 and 20
+pages. At 24 and 20 pages each system prompt's pages are evicted when the other one's block
+runs, and the next block prefills it again (2299 instead of 1403 tokens prefilled).
+`compute-sanitizer` memcheck: 0 errors on the alternating workload with 24 pages, where pages are
+evicted, graph and eager.
+
 ## Known Optimization Opportunities
 
 Done:
@@ -1120,6 +1178,7 @@ Done:
 - **Decode attention merge** (see [Split-KV Decode Attention](#split-kv-decode-attention)): the last block loads all split partials up front instead of one split at a time, same summation order, bit-identical. 25.6 → 12.8 µs per layer at kv_len ~1900; +3% decode at 1000 tokens.
 - **Batched decode** (see [Batched decode](#batched-decode)): up to 8 sequences per step, each weight read once for all of them, each sequence's output identical to running it alone. 8 sequences: ~1770 tok/s, 6.3× one sequence.
 - **Paged KV cache and continuous batching** (see [Paged KV cache and continuous batching](#paged-kv-cache-and-continuous-batching)): 32-position KV pages with a page table per row; a finished sequence's row and pages go to the next prompt. 32 prompts with mixed budgets: 1005 → ~1440 tok/s against static batches, peak KV 111 pages instead of 248 reserved; same step cost, every output identical to running alone.
+- **Prefix caching** (see [Prefix caching](#prefix-caching)): full prompt pages are cached under their prefix and shared by later prompts, with reference counts and LRU eviction. 32 questions after one system prompt: 14843 → 955 prompt tokens prefilled, prefill 462 → 203 ms, 1300 → ~1480 tok/s.
 
 Not implemented yet, in the order the measurements suggest:
 
@@ -1132,13 +1191,14 @@ Not implemented yet, in the order the measurements suggest:
 
 2. **KV Cache quantization** — INT8/FP8 K/V would halve the cache and the bytes decode attention reads. Measured, the gain here is small: at kv_len ~1900 decode attention is ~12.8 µs per layer, ~5% of a step, and runs at ~300 GB/s, so it is not limited by bytes yet; the whole cache at 2048 positions is 64 MB. It would also end the token-for-token match with HF. With batched decode, attention is ~7% of a B = 8 step (302 of 4322 µs at short contexts); it grows with context length and batch size.
 
-3. **Scheduling around prefill** — In continuous batching a new prompt's prefill runs alone while the other rows wait, and pages for its whole budget are taken up front. Chunked prefill mixed into decode steps, and growing a sequence's pages as it decodes (with preemption when the pool runs out), are the next steps.
+3. **Scheduling around prefill** — In continuous batching a new prompt's prefill runs alone while the other rows wait, and pages for its whole budget are taken up front. Prefix caching matches whole pages only, so up to 31 shared tokens past the last full page are prefilled again. Chunked prefill mixed into decode steps, and growing a sequence's pages as it decodes (with preemption when the pool runs out), are the next steps.
 
 4. **Speculative decoding** — A smaller draft model proposes tokens, and the full model verifies them in parallel. Reported to give 2–3× effective decode speedup.
 
 ## Limitations
 
 - Greedy decoding only (`sample_top_p` is a stub that falls back to greedy).
+- Output is not batch-invariant: stream-K's split of a prefill GEMM depends on the row count, so a prompt prefilled after a cached prefix can round differently from a full prefill and, rarely, change a greedy token (`LLAMA_NO_STREAM_K=1` restores it; see [Prefix caching](#prefix-caching)).
 - Batch mode runs up to 8 rows. A prompt's KV pages for its whole budget are reserved when it is admitted, and its prefill pauses the other rows' decoding.
 - Model shape is hardcoded in `llama_config.h` for Llama 3.2 1B, with `max_seq_len` = 2048.
 - Special-token strings in the prompt text (e.g. a literal `<|eot_id|>`) are tokenized as plain text; HF matches them as added tokens first.
