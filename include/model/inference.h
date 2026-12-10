@@ -1,6 +1,7 @@
 #pragma once
 
 #include "model/llama_config.h"
+#include "kernels/kernels.cuh"
 #include <vector>
 
 // ============================================================
@@ -21,9 +22,9 @@
 //    ffn_out:    [max_seq, hidden_size]     — FFN down output
 //    logits_half:[vocab_size]               — FP16 logits, last token
 //
-//  KV Cache: [num_layers, 2, num_kv_heads, max_seq, head_dim]
-//    Stored in FP16. Key and Value are separate for each layer.
-//    Grows as tokens are generated.
+//  KV Cache: per layer K and V, each [max_batch, max_seq, kv_dim], FP16.
+//    Sequence (slot) b of a batched decode owns rows [b·max_seq, (b+1)·max_seq).
+//    Single-sequence runs use slot 0.
 // ============================================================
 
 struct InferenceBuffers {
@@ -39,24 +40,24 @@ struct InferenceBuffers {
     half* logits_half;  // [vocab_size] — LM head output, last token only
 
     // KV Cache
-    // Layout: kv_cache[layer][0=K,1=V] points to [max_seq, num_kv_heads, head_dim]
-    half* kv_cache_k[LlamaConfig::num_layers];  // each [max_seq, kv_dim]
-    half* kv_cache_v[LlamaConfig::num_layers];  // each [max_seq, kv_dim]
+    half* kv_cache_k[LlamaConfig::num_layers];  // each [max_batch, max_seq, kv_dim]
+    half* kv_cache_v[LlamaConfig::num_layers];  // each [max_batch, max_seq, kv_dim]
 
     // Token IDs on GPU
-    int* token_ids;     // [max_seq]
+    int* token_ids;     // [max_batch, max_seq]
 
     // Decode state on the GPU, so one captured decode step serves every position
-    int* d_pos;         // [1] position of the token the next decode step consumes
-    int* d_argmax;      // [1] sample_greedy result
-    unsigned long long* d_argmax_partial;  // per-block argmax keys
-    unsigned* d_argmax_count;              // blocks done; the last one resets it
+    int* d_pos;         // [max_batch] position of the token the next decode step consumes
+    int* d_argmax;      // [max_batch] sample_greedy result
+    int* d_next;        // [max_batch] tokens the last batched step produced
+    unsigned long long* d_argmax_partial;  // [max_batch, ARGMAX_BLOCKS] per-block argmax keys
+    unsigned* d_argmax_count;              // [max_batch] blocks done; the last one resets it
 };
 
 class LlamaInference {
 public:
-    // Allocate all GPU buffers
-    bool init(int max_seq_len = LlamaConfig::max_seq_len);
+    // Allocate all GPU buffers; max_batch (<= MAX_DECODE_BATCH) KV slots of max_seq_len
+    bool init(int max_seq_len = LlamaConfig::max_seq_len, int max_batch = 1);
 
     // Free all GPU buffers
     void cleanup();
@@ -65,7 +66,8 @@ public:
     // Returns logits for the last token (on GPU)
     // seq_len: number of tokens in this pass
     // start_pos: position offset (0 for prefill, past_len for decode)
-    void forward(const LlamaWeights& weights, int seq_len, int start_pos);
+    // slot: which sequence's KV cache and token row to use
+    void forward(const LlamaWeights& weights, int seq_len, int start_pos, int slot = 0);
 
     // Greedy sampling: argmax of logits for last token
     int sample_greedy(int seq_len);
@@ -74,7 +76,7 @@ public:
     int sample_top_p(int seq_len, float temperature = 0.8f, float top_p = 0.9f);
 
     // Copy token IDs to GPU
-    void set_tokens(const int* ids, int count, int offset = 0);
+    void set_tokens(const int* ids, int count, int offset = 0, int slot = 0);
 
     // Get current KV cache length
     int kv_len() const { return kv_len_; }
@@ -101,9 +103,22 @@ public:
     template <typename OnToken>
     int decode_greedy(const LlamaWeights& weights, int first_token, int pos, int max_steps, OnToken on_token);
 
+    // Batched greedy decode of nb sequences in slots 0..nb-1, each already prefilled.
+    // Sequence b's first token sits at pos[b]. Every step runs one forward over all nb
+    // sequences (each weight is read once per step for all of them) and produces one
+    // token per sequence; on_step(k, tokens) gets step k's nb tokens (the ones at
+    // pos[b] + k + 1) for k + 1 < max_steps and stops the run by returning false.
+    // Needs max(pos) + max_steps <= max_seq. Returns the number of steps run.
+    template <typename OnStep>
+    int decode_batch(const LlamaWeights& weights, const int* first_tokens, const int* pos, int nb,
+                     int max_steps, OnStep on_step);
+    bool prepare_batch_graph(const LlamaWeights& weights, int nb) { return use_graph_ && batch_graph_ready(weights, nb); }
+
 private:
     InferenceBuffers buf_{};
     int max_seq_ = 0;
+    int max_batch_ = 1;
+    size_t slot_stride_ = 0;       // KV cache elements per slot
     int kv_len_ = 0;
     bool use_flash_ = true;
     bool use_wmma_ = true;
@@ -115,14 +130,23 @@ private:
     int* h_tokens_ = nullptr;      // pinned [2]
     void* events_[2] = {};         // cudaEvent_t
 
+    // Batched decode: one graph per batch size
+    void* batch_exec_[MAX_DECODE_BATCH + 1] = {};
+    const LlamaWeights* batch_weights_[MAX_DECODE_BATCH + 1] = {};
+    int* h_batch_ = nullptr;       // pinned [2, MAX_DECODE_BATCH] step outputs, [2, MAX_DECODE_BATCH] start state
+
     // Internal: GEMM dispatch (picks wmma or tiled based on config)
     void gemm(half* C, const half* A, const half* B, int M, int N, int K);
 
-    void launch_argmax(int* result, int* token_ids, int* d_pos, int max_seq);
+    void launch_argmax(int* result, int* token_ids, int* d_pos, int max_seq, int nb = 1, int* next = nullptr);
 
     // Forward pass body. With d_pos set (decode, seq_len 1) every position-dependent
-    // argument is read from the device, so the launches can be captured once.
-    void forward_impl(const LlamaWeights& weights, int seq_len, int start_pos, const int* d_pos);
+    // argument is read from the device, so the launches can be captured once. With
+    // nb > 1 (needs d_pos) it runs one decode token for each of slots 0..nb-1.
+    void forward_impl(const LlamaWeights& weights, int seq_len, int start_pos, const int* d_pos,
+                      int slot = 0, int nb = 1);
+    bool batch_supported() const;
+    void batch_step(const LlamaWeights& weights, int nb);
 
     // Graph-mode decode helpers (non-template parts of decode_greedy)
     bool graph_decode_ready(const LlamaWeights& weights);
@@ -130,6 +154,12 @@ private:
     void graph_decode_launch(int k, int pos, bool copy_out);
     int  graph_decode_wait(int k);
     void graph_decode_finish(int pos, int steps);
+
+    bool batch_graph_ready(const LlamaWeights& weights, int nb);
+    void batch_start(const LlamaWeights& weights, const int* first_tokens, const int* pos, int nb);
+    void batch_launch(const LlamaWeights& weights, int k, int nb, bool copy_out);
+    const int* batch_wait(int k);
+    void batch_finish();
 };
 
 template <typename OnToken>
@@ -161,5 +191,21 @@ int LlamaInference::decode_greedy(const LlamaWeights& weights, int first_token, 
         if (k > 0 && wanted(k - 1) && !on_token(graph_decode_wait(k - 1))) { k++; break; }
     }
     graph_decode_finish(pos, k);
+    return k;
+}
+
+template <typename OnStep>
+int LlamaInference::decode_batch(const LlamaWeights& weights, const int* first_tokens, const int* pos,
+                                 int nb, int max_steps, OnStep on_step) {
+    if (max_steps <= 0) return 0;
+    batch_start(weights, first_tokens, pos, nb);
+    // Same two-deep pipeline as decode_greedy: step k is enqueued before step k-1's
+    // tokens are waited for
+    int k = 0;
+    for (; k < max_steps; k++) {
+        batch_launch(weights, k, nb, k + 1 < max_steps);
+        if (k > 0 && !on_step(k - 1, batch_wait(k - 1))) { k++; break; }
+    }
+    batch_finish();
     return k;
 }

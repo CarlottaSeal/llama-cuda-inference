@@ -1696,6 +1696,138 @@ bool test_flash_decode() {
     return true;
 }
 
+// Batched decode kernels against the same kernels run one sequence at a time:
+// GEMV (every epilogue, split-K and not), the QKV + RoPE GEMV with per-sequence
+// positions and caches, and split-KV attention with per-sequence lengths. Row b
+// of a batch must be bit-identical to a launch on row b alone.
+bool test_batched_decode() {
+    printf("Testing batched decode (GEMV, QKV + RoPE, attention)... ");
+    auto fill = [](size_t n, int a, int b, float scale) {
+        std::vector<float> v(n);
+        for (size_t i = 0; i < n; i++) v[i] = ((int)((i * a + b) % 200) - 100) * scale;
+        return to_half(v);
+    };
+    auto upload = [](const std::vector<half>& h) {
+        half* d;
+        CUDA_CHECK(cudaMalloc(&d, h.size() * sizeof(half)));
+        CUDA_CHECK(cudaMemcpy(d, h.data(), h.size() * sizeof(half), cudaMemcpyHostToDevice));
+        return d;
+    };
+    auto download = [](const half* d, size_t n) {
+        std::vector<half> h(n);
+        CUDA_CHECK(cudaMemcpy(h.data(), d, n * sizeof(half), cudaMemcpyDeviceToHost));
+        return h;
+    };
+    const float eps = 1e-5f;
+    const int nbs[] = {2, 3, 5, 8};
+
+    // ---- GEMV: {N, K, epi}, epi 0 plain + norm, 1 plain, 2 residual, 3 SwiGLU + norm ----
+    const int shapes[][3] = { {3072, 2048, 0}, {20480, 2048, 0}, {4096, 2048, 1}, {2048, 8192, 2},
+                              {2048, 2048, 2}, {16384, 2048, 3} };
+    for (const auto& sh : shapes) {
+        const int N = sh[0], K = sh[1], epi = sh[2];
+        const int out_n = epi == 3 ? N / 2 : N;
+        half* d_W = upload(fill((size_t)K * N, 11, 5, 0.005f));
+        half* d_w = upload(fill(K, 3, 50, 0.01f));
+        half* d_x = upload(fill((size_t)8 * K, 7, 3, epi == 2 ? 0.005f : 0.02f));
+        auto y0 = fill((size_t)8 * N, 13, 1, 0.03f);
+        half* d_ref = upload(y0);
+        half* d_got = upload(y0);
+        auto launch = [&](half* y, const half* x, int nb) {
+            if (epi == 0)      launch_gemv(y, x, d_W, N, K, d_w, eps, nb);
+            else if (epi == 1) launch_gemv(y, x, d_W, N, K, nullptr, 0.0f, nb);
+            else if (epi == 2) launch_gemv_residual(y, x, d_W, N, K, nb);
+            else               launch_gemv_swiglu(y, x, d_W, N / 2, K, d_w, eps, nb);
+        };
+        for (int b = 0; b < 8; b++) launch(d_ref + (size_t)b * out_n, d_x + (size_t)b * K, 1);
+        auto ref = download(d_ref, (size_t)8 * out_n);
+        for (int nb : nbs) {
+            CUDA_CHECK(cudaMemcpy(d_got, y0.data(), y0.size() * sizeof(half), cudaMemcpyHostToDevice));
+            launch(d_got, d_x, nb);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            auto got = download(d_got, (size_t)nb * out_n);
+            if (memcmp(got.data(), ref.data(), got.size() * sizeof(half)) != 0) {
+                fprintf(stderr, "  GEMV N=%d K=%d epi=%d nb=%d differs from row-by-row\n", N, K, epi, nb);
+                return false;
+            }
+        }
+        for (half* p : {d_W, d_w, d_x, d_ref, d_got}) cudaFree(p);
+    }
+
+    // ---- QKV + RoPE: sequence b at position pos[b] in its own cache slot ----
+    {
+        const int K = 2048, H = 64, QD = 2048, KVD = 512, N = QD + 2 * KVD, MAXS = 300;
+        const RopeScaling sc{32.0f, 1.0f, 4.0f, 8192};
+        const size_t slot = (size_t)MAXS * KVD;
+        const int pos[8] = {0, 299, 17, 5, 150, 64, 1, 200};
+        half* d_W = upload(fill((size_t)K * N, 11, 5, 0.005f));
+        half* d_w = upload(fill(K, 3, 50, 0.01f));
+        half* d_x = upload(fill((size_t)8 * K, 7, 3, 0.02f));
+        auto cache0 = fill(8 * slot, 17, 9, 0.01f);
+        half *d_q_ref = upload(fill(8 * QD, 1, 0, 0.0f)), *d_q = upload(fill(8 * QD, 1, 0, 0.0f));
+        half *d_k_ref = upload(cache0), *d_v_ref = upload(cache0), *d_k = upload(cache0), *d_v = upload(cache0);
+        int* d_pos;
+        CUDA_CHECK(cudaMalloc(&d_pos, sizeof(pos)));
+        CUDA_CHECK(cudaMemcpy(d_pos, pos, sizeof(pos), cudaMemcpyHostToDevice));
+        for (int b = 0; b < 8; b++) {
+            QkvRopeArgs qa{d_q_ref + (size_t)b * QD, d_k_ref + b * slot, d_v_ref + b * slot, d_pos + b, -1,
+                           QD, KVD, H, 500000.0f, sc};
+            launch_gemv_qkv_rope(d_x + (size_t)b * K, d_W, K, qa, d_w, eps);
+        }
+        auto q_ref = download(d_q_ref, 8 * QD), k_ref = download(d_k_ref, 8 * slot), v_ref = download(d_v_ref, 8 * slot);
+        for (int nb : nbs) {
+            CUDA_CHECK(cudaMemcpy(d_k, cache0.data(), cache0.size() * sizeof(half), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_v, cache0.data(), cache0.size() * sizeof(half), cudaMemcpyHostToDevice));
+            QkvRopeArgs qa{d_q, d_k, d_v, d_pos, -1, QD, KVD, H, 500000.0f, sc, slot};
+            launch_gemv_qkv_rope(d_x, d_W, K, qa, d_w, eps, nb);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            auto q = download(d_q, (size_t)nb * QD), k = download(d_k, nb * slot), v = download(d_v, nb * slot);
+            if (memcmp(q.data(), q_ref.data(), q.size() * sizeof(half)) != 0 ||
+                memcmp(k.data(), k_ref.data(), k.size() * sizeof(half)) != 0 ||
+                memcmp(v.data(), v_ref.data(), v.size() * sizeof(half)) != 0) {
+                fprintf(stderr, "  QKV + RoPE nb=%d differs from row-by-row\n", nb);
+                return false;
+            }
+        }
+        for (half* p : {d_W, d_w, d_x, d_q_ref, d_q, d_k_ref, d_v_ref, d_k, d_v}) cudaFree(p);
+        cudaFree(d_pos);
+    }
+
+    // ---- split-KV attention: sequence b has kv_len pos[b] + 1 in its own slot ----
+    {
+        const int NQH = 32, NKVH = 8, HD = 64, MAXS = 2048;
+        const float scale = 1.0f / sqrtf((float)HD);
+        const size_t slot = (size_t)MAXS * NKVH * HD, qn = NQH * HD;
+        const int pos[8] = {0, 2047, 31, 32, 999, 64, 7, 1500};
+        half* d_Q = upload(fill(8 * qn, 37, 11, 0.01f));
+        half* d_K = upload(fill(8 * slot, 53, 7, 0.01f));
+        half* d_V = upload(fill(8 * slot, 29, 3, 0.01f));
+        half *d_ref = upload(fill(8 * qn, 1, 0, 0.0f)), *d_got = upload(fill(8 * qn, 1, 0, 0.0f));
+        int* d_pos;
+        CUDA_CHECK(cudaMalloc(&d_pos, sizeof(pos)));
+        CUDA_CHECK(cudaMemcpy(d_pos, pos, sizeof(pos), cudaMemcpyHostToDevice));
+        for (int b = 0; b < 8; b++)
+            launch_flash_decode_dev(d_ref + b * qn, d_Q + b * qn, d_K + b * slot, d_V + b * slot, d_pos + b,
+                                    MAXS, NQH, NKVH, HD, scale);
+        auto ref = download(d_ref, 8 * qn);
+        for (int nb : nbs) {
+            CUDA_CHECK(cudaMemset(d_got, 0xff, 8 * qn * sizeof(half)));
+            launch_flash_decode_dev(d_got, d_Q, d_K, d_V, d_pos, MAXS, NQH, NKVH, HD, scale, nb, slot);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            auto got = download(d_got, nb * qn);
+            if (memcmp(got.data(), ref.data(), got.size() * sizeof(half)) != 0) {
+                fprintf(stderr, "  decode attention nb=%d differs from one sequence at a time\n", nb);
+                return false;
+            }
+        }
+        for (half* p : {d_Q, d_K, d_V, d_ref, d_got}) cudaFree(p);
+        cudaFree(d_pos);
+    }
+
+    printf("PASSED\n");
+    return true;
+}
+
 bool test_flash_prefill() {
     printf("Testing Tensor Core prefill attention... ");
 
@@ -1797,6 +1929,9 @@ int main() {
     run(test_flash_attention, "Flash Attention");
     run(test_flash_decode,    "Split-KV decode attention");
     run(test_flash_prefill,   "Tensor Core prefill attention");
+
+    // Batched decode
+    run(test_batched_decode,  "Batched decode");
 
     printf("\n=== Results: %d passed, %d failed ===\n", passed, failed);
     return (failed > 0) ? 1 : 0;

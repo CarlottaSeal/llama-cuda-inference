@@ -338,6 +338,8 @@ __global__ void flash_attention_gqa_kernel(
 //  launch, deterministic. The merge issues its loads ahead (lanes
 //  over splits for m/l, 8 splits × 4 heads of O per batch): read
 //  one split at a time it was ~18 of the ~26 us at kv_len ~1900.
+//  Batched decode: gridDim.z is the sequence, each with its own Q/O
+//  rows, KV slot, length (d_pos[b] + 1), workspace and counters.
 // ============================================================
 
 constexpr int FD_D = 64;            // head_dim
@@ -347,21 +349,30 @@ constexpr int FD_MAX_SPLITS = 64;
 constexpr int FD_MAX_KV_HEADS = 8;
 static_assert(FD_MAX_SPLITS <= 64, "the merge gives each lane two splits");
 
-__device__ float    g_fd_o[FD_MAX_SPLITS * FD_MAX_KV_HEADS * FD_G * FD_D];
-__device__ float    g_fd_ml[FD_MAX_SPLITS * FD_MAX_KV_HEADS * FD_G * 2];
-__device__ unsigned g_fd_count[FD_MAX_KV_HEADS];
+constexpr int FD_WS_HEADS = FD_MAX_SPLITS * FD_MAX_KV_HEADS * FD_G;   // partials per sequence
+__device__ float    g_fd_o[MAX_DECODE_BATCH * FD_WS_HEADS * FD_D];
+__device__ float    g_fd_ml[MAX_DECODE_BATCH * FD_WS_HEADS * 2];
+__device__ unsigned g_fd_count[MAX_DECODE_BATCH * FD_MAX_KV_HEADS];
 
 __global__ void __launch_bounds__(32)
 flash_decode_kernel(half* __restrict__ O, const half* __restrict__ Q,
                     const half* __restrict__ K, const half* __restrict__ V,
                     int kv_len, int num_kv_heads, int chunk, float scale,
-                    const int* __restrict__ d_pos) {
-    if (d_pos) kv_len = *d_pos + 1;   // graph replay: position read on the device
+                    const int* __restrict__ d_pos, size_t cache_stride) {
+    const int b = blockIdx.z;          // sequence in a batched decode
+    if (d_pos) kv_len = d_pos[b] + 1;  // graph replay: position read on the device
     const int kvh = blockIdx.x, split = blockIdx.y, nsplit = gridDim.y;
     const int lane = threadIdx.x;
     const int kv_stride = num_kv_heads * FD_D;
     const int nqh = num_kv_heads * FD_G;
     const int qh0 = kvh * FD_G;
+    Q += (size_t)b * nqh * FD_D;
+    O += (size_t)b * nqh * FD_D;
+    K += b * cache_stride;
+    V += b * cache_stride;
+    float* const ws_o  = g_fd_o + (size_t)b * FD_WS_HEADS * FD_D;
+    float* const ws_ml = g_fd_ml + (size_t)b * FD_WS_HEADS * 2;
+    unsigned* const count = g_fd_count + b * FD_MAX_KV_HEADS;
 
     __shared__ float q_s[FD_G][FD_D];
     for (int i = lane; i < FD_G * FD_D; i += 32)
@@ -443,14 +454,14 @@ flash_decode_kernel(half* __restrict__ O, const half* __restrict__ Q,
     #pragma unroll
     for (int h = 0; h < FD_G; h++) {
         const int idx = split * nqh + qh0 + h;
-        g_fd_o[idx * FD_D + lane * 2]     = o[h][0];
-        g_fd_o[idx * FD_D + lane * 2 + 1] = o[h][1];
-        if (lane == 0) { g_fd_ml[idx * 2] = m[h]; g_fd_ml[idx * 2 + 1] = l[h]; }
+        ws_o[idx * FD_D + lane * 2]     = o[h][0];
+        ws_o[idx * FD_D + lane * 2 + 1] = o[h][1];
+        if (lane == 0) { ws_ml[idx * 2] = m[h]; ws_ml[idx * 2 + 1] = l[h]; }
     }
     __threadfence();
     __syncwarp();
     unsigned done = 0;
-    if (lane == 0) done = atomicAdd(&g_fd_count[kvh], 1u);
+    if (lane == 0) done = atomicAdd(&count[kvh], 1u);
     done = __shfl_sync(0xffffffffu, done, 0);
     if (done != (unsigned)nsplit - 1) return;
 
@@ -465,8 +476,8 @@ flash_decode_kernel(half* __restrict__ O, const half* __restrict__ Q,
         const int qh = qh0 + h;
         float ma = -FLT_MAX, mb = -FLT_MAX;
         la[h] = lb[h] = 0.0f;
-        if (lane < nused)      { ma = __ldcg(&g_fd_ml[(lane * nqh + qh) * 2]);        la[h] = __ldcg(&g_fd_ml[(lane * nqh + qh) * 2 + 1]); }
-        if (lane + 32 < nused) { mb = __ldcg(&g_fd_ml[((lane + 32) * nqh + qh) * 2]); lb[h] = __ldcg(&g_fd_ml[((lane + 32) * nqh + qh) * 2 + 1]); }
+        if (lane < nused)      { ma = __ldcg(&ws_ml[(lane * nqh + qh) * 2]);        la[h] = __ldcg(&ws_ml[(lane * nqh + qh) * 2 + 1]); }
+        if (lane + 32 < nused) { mb = __ldcg(&ws_ml[((lane + 32) * nqh + qh) * 2]); lb[h] = __ldcg(&ws_ml[((lane + 32) * nqh + qh) * 2 + 1]); }
         M[h] = warp_reduce_max(fmaxf(ma, mb));
         wa[h] = __expf(ma - M[h]);
         wb[h] = __expf(mb - M[h]);
@@ -479,7 +490,7 @@ flash_decode_kernel(half* __restrict__ O, const half* __restrict__ Q,
             #pragma unroll
             for (int h = 0; h < FD_G; h++)
                 ov[i][h] = sp0 + i < nused
-                    ? __ldcg(reinterpret_cast<const float2*>(&g_fd_o[((sp0 + i) * nqh + qh0 + h) * FD_D + lane * 2]))
+                    ? __ldcg(reinterpret_cast<const float2*>(&ws_o[((sp0 + i) * nqh + qh0 + h) * FD_D + lane * 2]))
                     : make_float2(0.0f, 0.0f);
         #pragma unroll
         for (int i = 0; i < 8; i++) {
@@ -500,7 +511,7 @@ flash_decode_kernel(half* __restrict__ O, const half* __restrict__ Q,
         float inv = 1.0f / L[h];
         *reinterpret_cast<half2*>(O + (qh0 + h) * FD_D + lane * 2) = __floats2half2_rn(o0[h] * inv, o1[h] * inv);
     }
-    if (lane == 0) g_fd_count[kvh] = 0;  // ready for the next launch
+    if (lane == 0) count[kvh] = 0;  // ready for the next launch
 }
 
 // ============================================================
@@ -708,18 +719,18 @@ void launch_flash_decode(half* out, const half* Q, const half* K, const half* V,
     // One 32-position tile per block until the split cap; longer contexts get longer chunks
     int chunk = max(FD_TILE, cdiv(cdiv(kv_len, FD_MAX_SPLITS), FD_TILE) * FD_TILE);
     dim3 grid(num_kv_heads, cdiv(kv_len, chunk));
-    flash_decode_kernel<<<grid, 32>>>(out, Q, K, V, kv_len, num_kv_heads, chunk, scale, nullptr);
+    flash_decode_kernel<<<grid, 32>>>(out, Q, K, V, kv_len, num_kv_heads, chunk, scale, nullptr, 0);
 }
 
 void launch_flash_decode_dev(half* out, const half* Q, const half* K, const half* V,
                              const int* d_pos, int max_kv_len, int num_q_heads, int num_kv_heads,
-                             int head_dim, float scale) {
+                             int head_dim, float scale, int nb, size_t cache_stride) {
     (void)num_q_heads; (void)head_dim;
     // Chunking as for the longest context this launch can see. A split past kv_len has
     // an empty range: it publishes m = -FLT_MAX, l = 0, O = 0, which the merge weights by 0.
     int chunk = max(FD_TILE, cdiv(cdiv(max_kv_len, FD_MAX_SPLITS), FD_TILE) * FD_TILE);
-    dim3 grid(num_kv_heads, cdiv(max_kv_len, chunk));
-    flash_decode_kernel<<<grid, 32>>>(out, Q, K, V, max_kv_len, num_kv_heads, chunk, scale, d_pos);
+    dim3 grid(num_kv_heads, cdiv(max_kv_len, chunk), nb);
+    flash_decode_kernel<<<grid, 32>>>(out, Q, K, V, max_kv_len, num_kv_heads, chunk, scale, d_pos, cache_stride);
 }
 
 void launch_flash_attention_gqa(

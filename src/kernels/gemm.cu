@@ -622,11 +622,21 @@ void launch_gemm_mma_swiglu(half* out, const half* A, const half* B_gate_up, int
 //    summation order is fixed, so results are deterministic.
 //  Requires N % 8 == 0 and 16-byte aligned W (cudaMalloc is).
 //
+//  Batched decode: NB = 1..8 rows of x (one token of each sequence).
+//    Each thread loads a weight uint4 once and accumulates it into
+//    all NB rows, so W is streamed once per step for the batch. The
+//    block's slice of x is staged in shared memory as xs[k][row], one
+//    16-byte load per k at NB = 8. The 32 row-group partials are then
+//    summed up to 4 rows per pass, 256 threads each adding one
+//    (row, column) over rg = 0..31. Every row sums in the same order
+//    as an NB = 1 launch, so a sequence's output does not depend on
+//    the batch it runs in.
+//
 //  Fusions for the decode step, each dropping one kernel:
-//    NORM: x is the raw hidden state; every block computes its
-//      RMSNorm into shared memory first (x is 4 KB and sits in L2),
-//      with the same summation order as rmsnorm_kernel, so the
-//      normalized vector is bit-identical to the unfused one.
+//    NORM: x is the raw hidden state; every block first computes the
+//      RMSNorm of each row (x sits in L2), with the same summation
+//      order as rmsnorm_kernel, so the normalized vector is
+//      bit-identical to the unfused one.
 //    GEMV_RESIDUAL: y += x × W, rounded like residual_add_kernel.
 //    GEMV_QKV_ROPE: a 64-column block is one Q, K or V head, so it
 //      holds both halves of every rotate_half pair. It rotates Q and
@@ -638,66 +648,76 @@ constexpr int GEMV_COLS    = 64;                 // columns per block
 constexpr int GEMV_THREADS = 256;
 constexpr int GEMV_ROWS    = GEMV_THREADS / 8;   // rows per block step (32)
 constexpr int GEMV_MAX_PARTIAL_BLOCKS = 1024;    // cap on split * col_blocks when split > 1
-constexpr int GEMV_NORM_MAX_K = 2048;            // NORM keeps the whole normalized x in shmem
+constexpr int GEMV_NORM_MAX_K = 2048;            // NORM is only used and tested at K = hidden_size
 
 enum { GEMV_PLAIN, GEMV_SWIGLU, GEMV_RESIDUAL, GEMV_QKV_ROPE };
 
-__device__ float    g_gemv_ws[GEMV_MAX_PARTIAL_BLOCKS * GEMV_COLS];
+__device__ float    g_gemv_ws[MAX_DECODE_BATCH * GEMV_MAX_PARTIAL_BLOCKS * GEMV_COLS];
 __device__ unsigned g_gemv_count[GEMV_MAX_PARTIAL_BLOCKS];
 
 static_assert(GEMV_COLS == 2 * GATE_UP_GROUP, "a GEMV block must hold one gate group and its up group");
 
-// Write the block's 64 finished column sums (held by threads 0..63). Must be
-// reached by the whole block. GEMV_SWIGLU: columns 0..31 are gate, 32..63 the
+// Rows are finished RP = min(NB, 4) at a time: thread t holds the sum of row
+// p·RP + t/64, column t%64 of the block, for pass p. gemv_store writes one pass;
+// the whole block must reach it. GEMV_SWIGLU: columns 0..31 are gate, 32..63 the
 // matching up; write silu(g) * u for 32 outputs. g and u are rounded to FP16
 // first and the math matches silu_mul_kernel, so the result is the same as
 // two plain GEMVs followed by launch_silu_mul given the same sums.
 // GEMV_RESIDUAL: the sum is rounded to FP16, then added to y like residual_add_kernel.
-template <int EPI>
-__device__ __forceinline__ void gemv_store(half* __restrict__ y, int n0, int N, float v,
+template <int EPI, int RP>
+__device__ __forceinline__ void gemv_store(half* __restrict__ y, int n0, int N, float v, int row, bool valid,
                                            const QkvRopeArgs& qa) {
-    const int tid = threadIdx.x;
+    const int r = threadIdx.x / GEMV_COLS, c = threadIdx.x % GEMV_COLS;
+    (void)r;
     if constexpr (EPI == GEMV_QKV_ROPE) {
         // Values rounded to FP16 as the qkv buffer held them, then rotated as rope_kernel does
-        __shared__ float fin[GEMV_COLS];
-        if (tid < GEMV_COLS) fin[tid] = __half2float(__float2half(v));
+        __shared__ float fin[RP][GEMV_COLS];
+        if (valid) fin[r][c] = __half2float(__float2half(v));
         __syncthreads();
-        const int pos = qa.d_pos ? *qa.d_pos : qa.start_pos;
-        const size_t row = (size_t)pos * qa.kv_dim;
+        if (!valid) return;
+        const int pos = qa.d_pos ? qa.d_pos[row] : qa.start_pos;
+        const size_t crow = row * qa.cache_stride + (size_t)pos * qa.kv_dim;
         if (n0 >= qa.q_dim + qa.kv_dim) {
-            if (tid < GEMV_COLS) qa.v_cache[row + (n0 - qa.q_dim - qa.kv_dim) + tid] = __float2half(fin[tid]);
-        } else if (tid < GEMV_COLS / 2) {
-            float freq = rope_freq(tid, qa.head_dim, qa.theta, qa.scaling);
+            qa.v_cache[crow + (n0 - qa.q_dim - qa.kv_dim) + c] = __float2half(fin[r][c]);
+        } else if (c < GEMV_COLS / 2) {
+            float freq = rope_freq(c, qa.head_dim, qa.theta, qa.scaling);
             float angle = (float)pos * freq;
             float cos_a = cosf(angle);
             float sin_a = sinf(angle);
-            float x0 = fin[tid], x1 = fin[tid + GEMV_COLS / 2];
+            float x0 = fin[r][c], x1 = fin[r][c + GEMV_COLS / 2];
             float out0 = x0 * cos_a - x1 * sin_a;
             float out1 = x0 * sin_a + x1 * cos_a;
-            half* dst = n0 < qa.q_dim ? qa.q + n0 : qa.k_cache + row + (n0 - qa.q_dim);
-            dst[tid]                 = __float2half(out0);
-            dst[tid + GEMV_COLS / 2] = __float2half(out1);
+            half* dst = n0 < qa.q_dim ? qa.q + (size_t)row * qa.q_dim + n0 : qa.k_cache + crow + (n0 - qa.q_dim);
+            dst[c]                 = __float2half(out0);
+            dst[c + GEMV_COLS / 2] = __float2half(out1);
         }
     } else if constexpr (EPI == GEMV_PLAIN) {
-        if (tid < GEMV_COLS && n0 + tid < N) y[n0 + tid] = __float2half(v);
+        if (valid && n0 + c < N) y[(size_t)row * N + n0 + c] = __float2half(v);
     } else if constexpr (EPI == GEMV_RESIDUAL) {
-        if (tid < GEMV_COLS && n0 + tid < N)
-            y[n0 + tid] = __float2half(__half2float(y[n0 + tid]) + __half2float(__float2half(v)));
+        half* yr = y + (size_t)row * N;
+        if (valid && n0 + c < N)
+            yr[n0 + c] = __float2half(__half2float(yr[n0 + c]) + __half2float(__float2half(v)));
     } else {
-        __shared__ float fin[GEMV_COLS];
-        if (tid < GEMV_COLS) fin[tid] = __half2float(__float2half(v));
+        __shared__ float fin[RP][GEMV_COLS];
+        if (valid) fin[r][c] = __half2float(__float2half(v));
         __syncthreads();
-        if (tid < GATE_UP_GROUP) {
-            float g = fin[tid], u = fin[GATE_UP_GROUP + tid];
+        if (valid && c < GATE_UP_GROUP) {
+            float g = fin[r][c], u = fin[r][GATE_UP_GROUP + c];
             float sigmoid_g = 1.0f / (1.0f + expf(-g));
             float silu_g = g * sigmoid_g;
-            y[blockIdx.x * GATE_UP_GROUP + tid] = __float2half(silu_g * u);
+            y[(size_t)row * (N / 2) + blockIdx.x * GATE_UP_GROUP + c] = __float2half(silu_g * u);
         }
     }
 }
 
-template <int EPI, bool NORM>
-__global__ void __launch_bounds__(GEMV_THREADS)
+// NB rows: each weight uint4 is loaded once and used for all NB rows. The
+// block's slice of x, rows k0..k1 of all NB vectors, is staged in shared memory
+// as xs[k][b], so one 16-byte load gives every row's x at k. Row b accumulates
+// in the same order as an NB = 1 launch, so its result is the same.
+// minBlocks = 1 spelled out: without it nvcc caps NB = 8 at ~100 registers, which
+// measured ~8% slower than the 118 it uses here (2 blocks per SM either way).
+template <int EPI, bool NORM, int NB>
+__global__ void __launch_bounds__(GEMV_THREADS, 1)
 gemv_kernel(half* __restrict__ y, const half* __restrict__ x,
             const half* __restrict__ W, int N, int K, int chunk,
             const half* __restrict__ norm_w, float eps, QkvRopeArgs qa) {
@@ -709,62 +729,118 @@ gemv_kernel(half* __restrict__ y, const half* __restrict__ x,
     const int col  = n0 + cg * 8;
     const int k0   = blockIdx.y * chunk;
     const int k1   = min(K, k0 + chunk);
+    const int len  = k1 - k0;
 
-    __shared__ half xs[NORM ? GEMV_NORM_MAX_K : 1];
+    // Dynamic shared memory: xs[len][NB] for the main loop, then red for the reduction
+    extern __shared__ __align__(16) unsigned char gemv_smem[];
+    half* xs = reinterpret_cast<half*>(gemv_smem);
+    __shared__ float s_rms_inv[NB];
     if constexpr (NORM) {
-        // Same per-thread order and reduction as rmsnorm_kernel with 256 threads
-        float ss = 0.0f;
+        // Sum of squares of every row in one pass, each with the per-thread order
+        // and reduction of rmsnorm_kernel with 256 threads (see block_reduce_sum)
+        float ss[NB] = {};
         for (int i = tid; i < K; i += GEMV_THREADS) {
-            float v = __half2float(x[i]);
-            ss += v * v;
+            #pragma unroll
+            for (int b = 0; b < NB; b++) {
+                float v = __half2float(x[(size_t)b * K + i]);
+                ss[b] += v * v;
+            }
         }
-        ss = block_reduce_sum(ss);
-        __shared__ float s_rms_inv;
-        if (tid == 0) s_rms_inv = rsqrtf(ss / (float)K + eps);
+        __shared__ float s_warp[NB][GEMV_THREADS / 32];
+        #pragma unroll
+        for (int b = 0; b < NB; b++) {
+            ss[b] = warp_reduce_sum(ss[b]);
+            if (lane == 0) s_warp[b][warp] = ss[b];
+        }
         __syncthreads();
-        float rms_inv = s_rms_inv;
-        for (int i = tid; i < K; i += GEMV_THREADS)
-            xs[i] = __float2half(__half2float(x[i]) * rms_inv * __half2float(norm_w[i]));
+        if (warp == 0) {
+            #pragma unroll
+            for (int b = 0; b < NB; b++) {
+                float v = warp_reduce_sum(lane < GEMV_THREADS / 32 ? s_warp[b][lane] : 0.0f);
+                if (lane == 0) s_rms_inv[b] = rsqrtf(v / (float)K + eps);
+            }
+        }
         __syncthreads();
     }
+    for (int i = tid; i < NB * len; i += GEMV_THREADS) {
+        const int b = i / len, kk = i - b * len;
+        const half v = x[(size_t)b * K + k0 + kk];
+        xs[kk * NB + b] = NORM ? __float2half(__half2float(v) * s_rms_inv[b] * __half2float(norm_w[k0 + kk])) : v;
+    }
+    __syncthreads();
 
-    float acc[8] = {};
-    if (col < N) {
-        #pragma unroll 4
-        for (int k = k0 + rg; k < k1; k += GEMV_ROWS) {
-            uint4 w = __ldg(reinterpret_cast<const uint4*>(W + (size_t)k * N + col));
-            float xk = __half2float(NORM ? xs[k] : x[k]);
-            const half2* w2 = reinterpret_cast<const half2*>(&w);
+    float acc[NB][8] = {};
+    auto fma_row = [&](uint4 w, int k) {
+        const half2* w2 = reinterpret_cast<const half2*>(&w);
+        half xv[NB];
+        const half* xp = xs + (k - k0) * NB;
+        if constexpr (NB == 8)      *reinterpret_cast<uint4*>(xv) = *reinterpret_cast<const uint4*>(xp);
+        else if constexpr (NB == 4) *reinterpret_cast<uint2*>(xv) = *reinterpret_cast<const uint2*>(xp);
+        else if constexpr (NB == 2) *reinterpret_cast<unsigned*>(xv) = *reinterpret_cast<const unsigned*>(xp);
+        else {
+            #pragma unroll
+            for (int b = 0; b < NB; b++) xv[b] = xp[b];
+        }
+        #pragma unroll
+        for (int b = 0; b < NB; b++) {
+            float xk = __half2float(xv[b]);
             #pragma unroll
             for (int j = 0; j < 4; j++) {
                 float2 f = __half22float2(w2[j]);
-                acc[2 * j]     = fmaf(xk, f.x, acc[2 * j]);
-                acc[2 * j + 1] = fmaf(xk, f.y, acc[2 * j + 1]);
+                acc[b][2 * j]     = fmaf(xk, f.x, acc[b][2 * j]);
+                acc[b][2 * j + 1] = fmaf(xk, f.y, acc[b][2 * j + 1]);
             }
         }
+    };
+    if (col < N) {
+        #pragma unroll 4
+        for (int k = k0 + rg; k < k1; k += GEMV_ROWS)
+            fma_row(__ldg(reinterpret_cast<const uint4*>(W + (size_t)k * N + col)), k);
     }
 
-    // Reduce the 32 row groups: red[rg][col_in_block]
-    __shared__ float red[GEMV_ROWS][GEMV_COLS];
+    // Reduce the 32 row groups, RP batch rows per pass: red[r][rg][col_in_block].
+    // Thread t then adds row r = t/64, column t%64 over rg = 0..31 in order.
+    constexpr int RP = NB < 4 ? NB : 4;
+    constexpr int NP = (NB + RP - 1) / RP;
+    auto red = reinterpret_cast<float (*)[GEMV_ROWS][GEMV_COLS]>(gemv_smem);   // [RP] after xs is done
+    const int my_r = tid / GEMV_COLS, my_c = tid % GEMV_COLS;
+    float sum[NP];
     #pragma unroll
-    for (int j = 0; j < 8; j++) red[rg][cg * 8 + j] = acc[j];
-    __syncthreads();
-
-    float sum = 0.0f;
-    if (tid < GEMV_COLS) {
-        #pragma unroll 8
-        for (int r = 0; r < GEMV_ROWS; r++) sum += red[r][tid];
+    for (int p = 0; p < NP; p++) {
+        __syncthreads();
+        #pragma unroll
+        for (int r = 0; r < RP; r++)
+            if (p * RP + r < NB) {
+                #pragma unroll
+                for (int j = 0; j < 8; j++) red[r][rg][cg * 8 + j] = acc[p * RP + r][j];
+            }
+        __syncthreads();
+        float v = 0.0f;
+        if (my_r < RP && p * RP + my_r < NB) {
+            #pragma unroll 8
+            for (int r = 0; r < GEMV_ROWS; r++) v += red[my_r][r][my_c];
+        }
+        sum[p] = v;
     }
+    auto row_of = [&](int p) { return p * RP + my_r; };
+    auto valid  = [&](int p) { return my_r < RP && p * RP + my_r < NB; };
 
-    const int n = n0 + tid;
     if (gridDim.y == 1) {
-        gemv_store<EPI>(y, n0, N, sum, qa);
+        #pragma unroll
+        for (int p = 0; p < NP; p++) {
+            if (p) __syncthreads();
+            gemv_store<EPI, RP>(y, n0, N, sum[p], row_of(p), valid(p), qa);
+        }
         return;
     }
 
     // Split-K: publish this block's partials, last block finishes
+    const int n = n0 + my_c;
     const int cols_in_grid = gridDim.x * GEMV_COLS;
-    if (tid < GEMV_COLS) g_gemv_ws[blockIdx.y * cols_in_grid + n] = sum;
+    const int rows_ws = gridDim.y * cols_in_grid;    // one batch row's partials
+    #pragma unroll
+    for (int p = 0; p < NP; p++)
+        if (valid(p)) g_gemv_ws[row_of(p) * rows_ws + blockIdx.y * cols_in_grid + n] = sum[p];
     __threadfence();
     __syncthreads();
 
@@ -776,21 +852,49 @@ gemv_kernel(half* __restrict__ y, const half* __restrict__ x,
     __syncthreads();
     if (!is_last) return;
 
-    float total = 0.0f;
-    if (tid < GEMV_COLS && n < N) {
-        for (int s = 0; s < (int)gridDim.y; s++)
-            total += __ldcg(&g_gemv_ws[s * cols_in_grid + n]);  // bypass L1: other SMs wrote these
-    }
+    float total[NP] = {};
+    #pragma unroll
+    for (int p = 0; p < NP; p++)
+        if (valid(p) && n < N)
+            for (int sp = 0; sp < (int)gridDim.y; sp++)
+                total[p] += __ldcg(&g_gemv_ws[row_of(p) * rows_ws + sp * cols_in_grid + n]);  // other SMs wrote these
     if (tid == 0) g_gemv_count[blockIdx.x] = 0;  // ready for the next launch
-    gemv_store<EPI>(y, n0, N, total, qa);
+    #pragma unroll
+    for (int p = 0; p < NP; p++) {
+        if (p) __syncthreads();
+        gemv_store<EPI, RP>(y, n0, N, total[p], row_of(p), valid(p), qa);
+    }
 }
 
 bool gemv_supported(int N) { return N % 8 == 0; }
 bool gemv_norm_supported(int K) { return K <= GEMV_NORM_MAX_K; }
 
+template <bool NORM, int EPI, int NB>
+static void launch_gemv_k(dim3 grid, size_t smem, half* y, const half* x, const half* W, int N, int K,
+                          int chunk, const half* norm_w, float eps, const QkvRopeArgs& qa) {
+    static size_t smem_set = 0;
+    if (smem > smem_set) {
+        CUDA_CHECK(cudaFuncSetAttribute(gemv_kernel<EPI, NORM, NB>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+        smem_set = smem;
+    }
+    gemv_kernel<EPI, NORM, NB><<<grid, GEMV_THREADS, smem>>>(y, x, W, N, K, chunk, norm_w, eps, qa);
+}
+
+template <int EPI, int NB>
+static void launch_gemv_nb(dim3 grid, half* y, const half* x, const half* W, int N, int K, int chunk,
+                           const half* norm_w, float eps, const QkvRopeArgs& qa) {
+    // The block's x slice, then (reused) the reduction buffer of min(NB, 4) rows
+    constexpr size_t red_bytes = (size_t)(NB < 4 ? NB : 4) * GEMV_ROWS * GEMV_COLS * sizeof(float);
+    const size_t smem = std::max((size_t)chunk * NB * sizeof(half), red_bytes);
+    if (smem > 96 * 1024) { fprintf(stderr, "gemv: x slice of %zu B does not fit in shared memory\n", smem); exit(1); }
+    if (norm_w) launch_gemv_k<true, EPI, NB>(grid, smem, y, x, W, N, K, chunk, norm_w, eps, qa);
+    else        launch_gemv_k<false, EPI, NB>(grid, smem, y, x, W, N, K, chunk, nullptr, 0.0f, qa);
+}
+
 template <int EPI>
 static void launch_gemv_impl(half* y, const half* x, const half* W, int N, int K,
-                             const half* norm_w, float eps, const QkvRopeArgs& qa = {}) {
+                             const half* norm_w, float eps, int nb, const QkvRopeArgs& qa = {}) {
     static int target_blocks = 0;
     if (!target_blocks) {
         int dev = 0, sms = 0;
@@ -810,21 +914,28 @@ static void launch_gemv_impl(half* y, const half* x, const half* W, int N, int K
     int chunk = cdiv(cdiv(K, split), GEMV_ROWS) * GEMV_ROWS;
     split = cdiv(K, chunk);
     dim3 grid(col_blocks, split);
-    if (norm_w) {
-        if (!gemv_norm_supported(K)) { fprintf(stderr, "gemv: NORM needs K <= %d\n", GEMV_NORM_MAX_K); exit(1); }
-        gemv_kernel<EPI, true><<<grid, GEMV_THREADS>>>(y, x, W, N, K, chunk, norm_w, eps, qa);
-    } else {
-        gemv_kernel<EPI, false><<<grid, GEMV_THREADS>>>(y, x, W, N, K, chunk, nullptr, 0.0f, qa);
+    if (norm_w && !gemv_norm_supported(K)) { fprintf(stderr, "gemv: NORM needs K <= %d\n", GEMV_NORM_MAX_K); exit(1); }
+    switch (nb) {
+    case 1: launch_gemv_nb<EPI, 1>(grid, y, x, W, N, K, chunk, norm_w, eps, qa); break;
+    case 2: launch_gemv_nb<EPI, 2>(grid, y, x, W, N, K, chunk, norm_w, eps, qa); break;
+    case 3: launch_gemv_nb<EPI, 3>(grid, y, x, W, N, K, chunk, norm_w, eps, qa); break;
+    case 4: launch_gemv_nb<EPI, 4>(grid, y, x, W, N, K, chunk, norm_w, eps, qa); break;
+    case 5: launch_gemv_nb<EPI, 5>(grid, y, x, W, N, K, chunk, norm_w, eps, qa); break;
+    case 6: launch_gemv_nb<EPI, 6>(grid, y, x, W, N, K, chunk, norm_w, eps, qa); break;
+    case 7: launch_gemv_nb<EPI, 7>(grid, y, x, W, N, K, chunk, norm_w, eps, qa); break;
+    case 8: launch_gemv_nb<EPI, 8>(grid, y, x, W, N, K, chunk, norm_w, eps, qa); break;
+    default: fprintf(stderr, "gemv: nb must be 1..%d\n", MAX_DECODE_BATCH); exit(1);
     }
 }
+static_assert(MAX_DECODE_BATCH == 8, "launch_gemv_impl instantiates nb = 1..8");
 
 void launch_gemv(half* y, const half* x, const half* W, int N, int K,
-                 const half* norm_w, float eps) {
-    launch_gemv_impl<GEMV_PLAIN>(y, x, W, N, K, norm_w, eps);
+                 const half* norm_w, float eps, int nb) {
+    launch_gemv_impl<GEMV_PLAIN>(y, x, W, N, K, norm_w, eps, nb);
 }
 
-void launch_gemv_residual(half* y, const half* x, const half* W, int N, int K) {
-    launch_gemv_impl<GEMV_RESIDUAL>(y, x, W, N, K, nullptr, 0.0f);
+void launch_gemv_residual(half* y, const half* x, const half* W, int N, int K, int nb) {
+    launch_gemv_impl<GEMV_RESIDUAL>(y, x, W, N, K, nullptr, 0.0f, nb);
 }
 
 bool gemv_qkv_rope_supported(int q_dim, int kv_dim, int head_dim) {
@@ -832,12 +943,12 @@ bool gemv_qkv_rope_supported(int q_dim, int kv_dim, int head_dim) {
 }
 
 void launch_gemv_qkv_rope(const half* x, const half* W_qkv, int K, const QkvRopeArgs& a,
-                          const half* norm_w, float eps) {
-    launch_gemv_impl<GEMV_QKV_ROPE>(nullptr, x, W_qkv, a.q_dim + 2 * a.kv_dim, K, norm_w, eps, a);
+                          const half* norm_w, float eps, int nb) {
+    launch_gemv_impl<GEMV_QKV_ROPE>(nullptr, x, W_qkv, a.q_dim + 2 * a.kv_dim, K, norm_w, eps, nb, a);
 }
 
 void launch_gemv_swiglu(half* out, const half* x, const half* W_gate_up, int I, int K,
-                        const half* norm_w, float eps) {
+                        const half* norm_w, float eps, int nb) {
     // 2*I columns, a multiple of 64: every block is a full gate group + up group
-    launch_gemv_impl<GEMV_SWIGLU>(out, x, W_gate_up, 2 * I, K, norm_w, eps);
+    launch_gemv_impl<GEMV_SWIGLU>(out, x, W_gate_up, 2 * I, K, norm_w, eps, nb);
 }

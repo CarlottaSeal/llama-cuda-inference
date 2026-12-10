@@ -11,7 +11,7 @@ capital and largest city. Paris is the most populous urban area in the European 
 
 **Status:** runs the official `meta-llama/Llama-3.2-1B` checkpoint end to end. Greedy output
 matches HF `transformers` token for token on the prompts checked (see [Correctness](#correctness)).
-Every kernel is also unit-tested against a CPU reference (21 tests), and the forward pass runs
+Every kernel is also unit-tested against a CPU reference (22 tests), and the forward pass runs
 clean under `compute-sanitizer`. Decode runs at ~273 tok/s at 128 tokens and ~254 tok/s for 200
 tokens after an 1802-token prompt. A split-KV decode attention kernel keeps long contexts from slowing it down. It started at ~14.6:
 transposing weights at load time brought it to ~51, a dedicated M=1 GEMV to ~200, fusing
@@ -22,7 +22,10 @@ QKV split and RoPE into fewer kernels (197 → 83 per step) added another ~7% (~
 decode projections stream weights at 92–95% of DRAM bandwidth. Prefill attention runs on Tensor
 Cores (a port of the author's FlashAttention-lite
 v5), and the projections use a block-tiled `mma.sync` GEMM at 70–78 TFLOPS, so a 2K-token prefill
-takes ~53 ms, down from ~715 ms; see [Performance](#performance).
+takes ~53 ms, down from ~715 ms; see [Performance](#performance). Up to 8 prompts can also
+decode as one batch, each weight read once per step for all of them: 8 sequences produce ~1770
+tok/s together (6.3× one sequence), and each one's output is identical to running it alone; see
+[Batched decode](#batched-decode).
 
 ## Architecture
 
@@ -233,6 +236,7 @@ llama-cuda-inference/
 └── tests/
     ├── test_kernels.cu                 # Per-kernel unit tests with CPU reference
     ├── bench_gemm.cu                   # Prefill GEMM timing, stream-K off vs on
+    ├── bench_gemv.cu                   # Decode GEMV timing per batch size
     └── tokenizer_check.cpp             # Tokenizer cases with ids from HF
 ```
 
@@ -268,6 +272,7 @@ token also needs "Read contents of gated repos you can access" enabled.
 ### Run Inference
 ```bash
 ./llama_inference ./models/Llama-3.2-1B "The future of AI is" 256
+./llama_inference ./models/Llama-3.2-1B @prompts.txt 256    # batched decode: one prompt per line, up to 8
 ```
 
 ### Run Tests
@@ -299,10 +304,10 @@ The first version transposed each weight into a scratch buffer on every forward:
 
 ### KV Cache Layout
 ```
-kv_cache_k[layer]: [max_seq_len, num_kv_heads × head_dim]
-kv_cache_v[layer]: [max_seq_len, num_kv_heads × head_dim]
+kv_cache_k[layer]: [max_batch, max_seq_len, num_kv_heads × head_dim]
+kv_cache_v[layer]: [max_batch, max_seq_len, num_kv_heads × head_dim]
 ```
-Separate K/V per layer. During prefill, positions `[0, seq_len)` are filled. During decode, position `[kv_len]` is appended. The attention kernel reads `[0, kv_len)` regardless of mode.
+Separate K/V per layer, one `max_seq_len` slot per sequence (a single prompt uses slot 0). During prefill, positions `[0, seq_len)` of the slot are filled. During decode, position `[kv_len]` is appended. The attention kernel reads `[0, kv_len)` of each slot regardless of mode.
 
 ### Hand-Written JSON Parser
 Both safetensors headers and tokenizer.json use a minimal hand-written JSON parser. This avoids the nlohmann/json dependency (300K+ lines) for parsing two specific, well-defined JSON structures.
@@ -937,6 +942,91 @@ To sweep prefill and decode throughput:
 ./scripts/benchmark.sh ./models/Llama-3.2-1B [build_dir]
 ```
 
+### Batched decode
+
+A decode step reads all 2.47 GB of weights to produce one token. Batched decode runs up to 8
+sequences together: each prompt is prefilled into its own KV slot, then every step is one
+forward over all of them, one token per sequence, with the weights read once.
+
+```bash
+./llama_inference ./models/Llama-3.2-1B @prompts.txt 256    # one prompt per line, up to 8
+```
+
+- **GEMV over NB rows.** `gemv_kernel<EPI, NORM, NB>`, NB = 1..8: each thread loads a weight
+  uint4 once and accumulates it into all NB rows. The block's slice of x is staged in shared
+  memory as `xs[k][row]`, one 16-byte load per k at NB = 8, and the RMSNorm prologue sums the
+  squares of all rows in one pass.
+- **Same order as one sequence.** Each row accumulates over k in the same order as an NB = 1
+  launch, the 32 row-group partials are added in the same order (up to 4 rows per pass, one
+  (row, column) per thread), and the norm keeps `rmsnorm_kernel`'s order. A sequence's output
+  does not depend on the batch it runs in.
+- **Per-sequence state.** `d_pos[b]`, a token row and a KV slot per sequence. The QKV + RoPE
+  epilogue writes each row's K/V into its slot at its position; decode attention gets a third
+  grid dimension for the sequence, with its own length, partials and counters; the argmax runs
+  one row per sequence and also writes the token to `d_next[b]`, so the host copies one small
+  array per step. One CUDA graph per batch size.
+
+Throughput, 1000 steps from short prompts (5–21 tokens), 2 runs per batch size. tok/s is B ×
+steps/s: every sequence gets a token each step (a sequence that reaches EOS keeps stepping until
+the run ends, and those tokens are dropped).
+
+| B | steps/s | tok/s | vs B = 1 |
+|---|---|---|---|
+| 1 | 278–280 | 279 | 1.0× |
+| 2 | 277–278 | 555 | 2.0× |
+| 3 | 267–270 | 805 | 2.9× |
+| 4 | 260 | 1041 | 3.7× |
+| 5 | 242–244 | 1214 | 4.4× |
+| 6 | 236–238 | 1422 | 5.1× |
+| 7 | 227 | 1591 | 5.7× |
+| 8 | 221 | **1769** | **6.3×** |
+
+nsys, 1000-step runs, median over steps 101–999:
+
+| | B = 1 | B = 8 |
+|---|---|---|
+| step span | 3.31 ms | 4.32 ms |
+| gate/up GEMV | 1326 µs | 1655 µs |
+| down GEMV | 689 µs | 835 µs |
+| LM head | 637 µs | 715 µs |
+| QKV GEMV | 310 µs | 491 µs |
+| o GEMV | 194 µs | 248 µs |
+| decode attention | 114 µs | 302 µs |
+
+At B = 8 the GEMVs read weights at ~650 GB/s instead of ~790. ncu on gate/up at NB = 8: 118
+registers per thread (the 64 accumulators of 8 rows × 8 columns), so 2 blocks, 16 warps, per SM;
+61% of the stalls wait on global loads, and DRAM is at 69%. What did not help:
+
+- Capping registers for 3 blocks per SM (`__launch_bounds__(256, 3)`): spills, 2–4× slower.
+- Software-pipelining the weight loads in registers, or a cp.async pipeline into shared memory
+  (4–12 stages): no gain. The cp.async version still needs ~98 registers for the accumulators,
+  so it stays at 2 blocks per SM.
+- Loading the first weight rows before the RMSNorm prologue: within run-to-run spread.
+
+What did help, at B = 8: finishing the reduction 4 rows per pass with all 256 threads instead of
+one row per pass on 64 threads, and spelling out `__launch_bounds__(256, 1)`. Without the 1, nvcc
+held NB = 8 to ~100 registers and the kernels ran ~8% slower (`bench_gemv`). The first working
+version ran 199 steps/s at B = 8 (200 steps); this one runs 221.
+
+B = 1 runs the same kernel with NB = 1. In nsys a step went from 3.28 to 3.31 ms (QKV +15 µs,
+o and down +26 µs, gate/up −12 µs); end to end, 5 interleaved 1000-token runs gave 281.1–286.5
+tok/s before and 281.2–284.6 after, no measurable difference.
+
+Each sequence's output is identical to running it alone: 8 prompts for 300 tokens with graphs
+and with `LLAMA_NO_GRAPH=1`, the first 3 of them, and 4 prompts mixing 1403- and 557-token
+prompts with 6-token ones (200 tokens). Single-prompt output is unchanged from `18bcdcb` over
+1000 tokens. A new unit test (22 in total) compares every GEMV epilogue (split-K and not), QKV +
+RoPE with per-sequence positions and slots, and decode attention with per-sequence lengths at
+nb = 2, 3, 5 and 8 against one row at a time, bit for bit. `compute-sanitizer` memcheck reports
+0 errors on batched runs (graph and eager) and on the tests, racecheck 0 hazards on the tests.
+
+```bash
+./bench_gemv [nb ...]   # default 1 2 4 8
+```
+
+This is static batching: all prompts are prefilled first, one at a time, and step together until
+the run ends; a finished sequence keeps its slot, and every slot reserves `max_seq` positions.
+
 ## Known Optimization Opportunities
 
 Done:
@@ -955,6 +1045,7 @@ Done:
 - **Prefill GEMM epilogue** (see [Prefill GEMM epilogue](#prefill-gemm-epilogue)): tile staged in shared memory, 16-byte stores, residual add (o, down) and SwiGLU (gate/up) in the epilogue, bit-identical. 210 → 162 prefill kernels; 2K-token prefill ~58 → ~54 ms.
 - **Prefill GEMM tail** (see [Prefill GEMM tail (stream-K)](#prefill-gemm-tail-stream-k)): the tiles of a partial last wave are split along k over all slots, last-arriving block sums the parts in a fixed order. Prefill −16% at 1027 tokens, −12–13% at 134 and 514, −5% at 1996.
 - **Decode attention merge** (see [Split-KV Decode Attention](#split-kv-decode-attention)): the last block loads all split partials up front instead of one split at a time, same summation order, bit-identical. 25.6 → 12.8 µs per layer at kv_len ~1900; +3% decode at 1000 tokens.
+- **Batched decode** (see [Batched decode](#batched-decode)): up to 8 sequences per step, each weight read once for all of them, each sequence's output identical to running it alone. 8 sequences: ~1770 tok/s, 6.3× one sequence.
 
 Not implemented yet, in the order the measurements suggest:
 
@@ -965,15 +1056,16 @@ Not implemented yet, in the order the measurements suggest:
 
    Removing the ramp would take a persistent kernel that streams a whole layer's weights in one launch, for at most ~4%.
 
-2. **KV Cache quantization** — INT8/FP8 K/V would halve the cache and the bytes decode attention reads. Measured, the gain here is small: at kv_len ~1900 decode attention is ~12.8 µs per layer, ~5% of a step, and runs at ~300 GB/s, so it is not limited by bytes yet; the whole cache at 2048 positions is 64 MB. It would also end the token-for-token match with HF. Worth it with longer contexts or batching.
+2. **KV Cache quantization** — INT8/FP8 K/V would halve the cache and the bytes decode attention reads. Measured, the gain here is small: at kv_len ~1900 decode attention is ~12.8 µs per layer, ~5% of a step, and runs at ~300 GB/s, so it is not limited by bytes yet; the whole cache at 2048 positions is 64 MB. It would also end the token-for-token match with HF. With batched decode, attention is ~7% of a B = 8 step (302 of 4322 µs at short contexts); it grows with context length and batch size.
 
-3. **PagedAttention** — The current contiguous KV cache wastes memory on short sequences. Paged allocation (vLLM-style) enables efficient batching of variable-length sequences.
+3. **PagedAttention and continuous batching** — Batched decode gives every sequence a fixed `max_seq` slot, and a finished sequence holds its slot until the run ends. Paged K/V blocks with a per-sequence block table would size each sequence's cache to its length, and would let a new prompt join a running batch when another one finishes.
 
 4. **Speculative decoding** — A smaller draft model proposes tokens, and the full model verifies them in parallel. Reported to give 2–3× effective decode speedup.
 
 ## Limitations
 
-- Batch size 1, greedy decoding only (`sample_top_p` is a stub that falls back to greedy).
+- Greedy decoding only (`sample_top_p` is a stub that falls back to greedy).
+- Batched decode is static, up to 8 sequences: prompts are prefilled one at a time before decoding starts, and no sequence can join or leave a running batch.
 - Model shape is hardcoded in `llama_config.h` for Llama 3.2 1B, with `max_seq_len` = 2048.
 - Special-token strings in the prompt text (e.g. a literal `<|eot_id|>`) are tokenized as plain text; HF matches them as added tokens first.
 
