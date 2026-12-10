@@ -1701,7 +1701,7 @@ bool test_flash_decode() {
 // positions and caches, and split-KV attention with per-sequence lengths. Row b
 // of a batch must be bit-identical to a launch on row b alone.
 bool test_batched_decode() {
-    printf("Testing batched decode (GEMV, QKV + RoPE, attention)... ");
+    printf("Testing batched decode (GEMV, paged QKV + RoPE and attention)... ");
     auto fill = [](size_t n, int a, int b, float scale) {
         std::vector<float> v(n);
         for (size_t i = 0; i < n; i++) v[i] = ((int)((i * a + b) % 200) - 100) * scale;
@@ -1754,18 +1754,31 @@ bool test_batched_decode() {
         for (half* p : {d_W, d_w, d_x, d_ref, d_got}) cudaFree(p);
     }
 
-    // ---- QKV + RoPE: sequence b at position pos[b] in its own cache slot ----
+    // Paged KV: sequence b's pages are pps entries of a page table, scattered through a
+    // pool of 8·pps pages. launch_kv_page_copy moves a contiguous cache in and out.
+    auto page_table = [](int pps) {
+        std::vector<int> t(8 * pps);
+        for (int i = 0; i < 8 * pps; i++) t[i] = (i * 37 + 5) % (8 * pps);
+        int* d;
+        CUDA_CHECK(cudaMalloc(&d, t.size() * sizeof(int)));
+        CUDA_CHECK(cudaMemcpy(d, t.data(), t.size() * sizeof(int), cudaMemcpyHostToDevice));
+        return d;
+    };
+
+    // ---- QKV + RoPE: sequence b at position pos[b], K/V into its pages ----
     {
-        const int K = 2048, H = 64, QD = 2048, KVD = 512, N = QD + 2 * KVD, MAXS = 300;
+        const int K = 2048, H = 64, QD = 2048, KVD = 512, N = QD + 2 * KVD, MAXS = 320, PPS = MAXS / KV_PAGE;
         const RopeScaling sc{32.0f, 1.0f, 4.0f, 8192};
         const size_t slot = (size_t)MAXS * KVD;
-        const int pos[8] = {0, 299, 17, 5, 150, 64, 1, 200};
+        const int pos[8] = {0, 319, 17, 5, 150, 64, 1, 200};
         half* d_W = upload(fill((size_t)K * N, 11, 5, 0.005f));
         half* d_w = upload(fill(K, 3, 50, 0.01f));
         half* d_x = upload(fill((size_t)8 * K, 7, 3, 0.02f));
         auto cache0 = fill(8 * slot, 17, 9, 0.01f);
         half *d_q_ref = upload(fill(8 * QD, 1, 0, 0.0f)), *d_q = upload(fill(8 * QD, 1, 0, 0.0f));
         half *d_k_ref = upload(cache0), *d_v_ref = upload(cache0), *d_k = upload(cache0), *d_v = upload(cache0);
+        half *d_kp = upload(cache0), *d_vp = upload(cache0);   // pools, 8·PPS pages
+        int* d_pages = page_table(PPS);
         int* d_pos;
         CUDA_CHECK(cudaMalloc(&d_pos, sizeof(pos)));
         CUDA_CHECK(cudaMemcpy(d_pos, pos, sizeof(pos), cudaMemcpyHostToDevice));
@@ -1778,50 +1791,62 @@ bool test_batched_decode() {
         for (int nb : nbs) {
             CUDA_CHECK(cudaMemcpy(d_k, cache0.data(), cache0.size() * sizeof(half), cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(d_v, cache0.data(), cache0.size() * sizeof(half), cudaMemcpyHostToDevice));
-            QkvRopeArgs qa{d_q, d_k, d_v, d_pos, -1, QD, KVD, H, 500000.0f, sc, slot};
+            for (int b = 0; b < 8; b++)
+                launch_kv_page_copy(d_kp, d_vp, d_k + b * slot, d_v + b * slot, d_pages + b * PPS, 0, MAXS, KVD, true);
+            QkvRopeArgs qa{d_q, d_kp, d_vp, d_pos, -1, QD, KVD, H, 500000.0f, sc, d_pages, PPS};
             launch_gemv_qkv_rope(d_x, d_W, K, qa, d_w, eps, nb);
+            for (int b = 0; b < 8; b++)
+                launch_kv_page_copy(d_kp, d_vp, d_k + b * slot, d_v + b * slot, d_pages + b * PPS, 0, MAXS, KVD, false);
             CUDA_CHECK(cudaDeviceSynchronize());
-            auto q = download(d_q, (size_t)nb * QD), k = download(d_k, nb * slot), v = download(d_v, nb * slot);
+            auto q = download(d_q, (size_t)nb * QD), k = download(d_k, 8 * slot), v = download(d_v, 8 * slot);
             if (memcmp(q.data(), q_ref.data(), q.size() * sizeof(half)) != 0 ||
-                memcmp(k.data(), k_ref.data(), k.size() * sizeof(half)) != 0 ||
-                memcmp(v.data(), v_ref.data(), v.size() * sizeof(half)) != 0) {
-                fprintf(stderr, "  QKV + RoPE nb=%d differs from row-by-row\n", nb);
+                memcmp(k.data(), k_ref.data(), nb * slot * sizeof(half)) != 0 ||
+                memcmp(v.data(), v_ref.data(), nb * slot * sizeof(half)) != 0 ||
+                memcmp(k.data() + nb * slot, cache0.data() + nb * slot, (8 - nb) * slot * sizeof(half)) != 0) {
+                fprintf(stderr, "  paged QKV + RoPE nb=%d differs from row-by-row\n", nb);
                 return false;
             }
         }
-        for (half* p : {d_W, d_w, d_x, d_q_ref, d_q, d_k_ref, d_v_ref, d_k, d_v}) cudaFree(p);
+        for (half* p : {d_W, d_w, d_x, d_q_ref, d_q, d_k_ref, d_v_ref, d_k, d_v, d_kp, d_vp}) cudaFree(p);
         cudaFree(d_pos);
+        cudaFree(d_pages);
     }
 
-    // ---- split-KV attention: sequence b has kv_len pos[b] + 1 in its own slot ----
+    // ---- split-KV attention: sequence b has kv_len pos[b] + 1, read through its pages ----
     {
-        const int NQH = 32, NKVH = 8, HD = 64, MAXS = 2048;
+        const int NQH = 32, NKVH = 8, HD = 64, MAXS = 2048, PPS = MAXS / KV_PAGE;
         const float scale = 1.0f / sqrtf((float)HD);
         const size_t slot = (size_t)MAXS * NKVH * HD, qn = NQH * HD;
         const int pos[8] = {0, 2047, 31, 32, 999, 64, 7, 1500};
         half* d_Q = upload(fill(8 * qn, 37, 11, 0.01f));
         half* d_K = upload(fill(8 * slot, 53, 7, 0.01f));
         half* d_V = upload(fill(8 * slot, 29, 3, 0.01f));
+        half *d_Kp = upload(fill(8 * slot, 1, 0, 0.0f)), *d_Vp = upload(fill(8 * slot, 1, 0, 0.0f));
         half *d_ref = upload(fill(8 * qn, 1, 0, 0.0f)), *d_got = upload(fill(8 * qn, 1, 0, 0.0f));
+        int* d_pages = page_table(PPS);
         int* d_pos;
         CUDA_CHECK(cudaMalloc(&d_pos, sizeof(pos)));
         CUDA_CHECK(cudaMemcpy(d_pos, pos, sizeof(pos), cudaMemcpyHostToDevice));
-        for (int b = 0; b < 8; b++)
+        for (int b = 0; b < 8; b++) {
             launch_flash_decode_dev(d_ref + b * qn, d_Q + b * qn, d_K + b * slot, d_V + b * slot, d_pos + b,
                                     MAXS, NQH, NKVH, HD, scale);
+            launch_kv_page_copy(d_Kp, d_Vp, d_K + b * slot, d_V + b * slot, d_pages + b * PPS, 0, MAXS,
+                                NKVH * HD, true);
+        }
         auto ref = download(d_ref, 8 * qn);
         for (int nb : nbs) {
             CUDA_CHECK(cudaMemset(d_got, 0xff, 8 * qn * sizeof(half)));
-            launch_flash_decode_dev(d_got, d_Q, d_K, d_V, d_pos, MAXS, NQH, NKVH, HD, scale, nb, slot);
+            launch_flash_decode_dev(d_got, d_Q, d_Kp, d_Vp, d_pos, MAXS, NQH, NKVH, HD, scale, nb, d_pages, PPS);
             CUDA_CHECK(cudaDeviceSynchronize());
             auto got = download(d_got, nb * qn);
             if (memcmp(got.data(), ref.data(), got.size() * sizeof(half)) != 0) {
-                fprintf(stderr, "  decode attention nb=%d differs from one sequence at a time\n", nb);
+                fprintf(stderr, "  paged decode attention nb=%d differs from one sequence at a time\n", nb);
                 return false;
             }
         }
-        for (half* p : {d_Q, d_K, d_V, d_ref, d_got}) cudaFree(p);
+        for (half* p : {d_Q, d_K, d_V, d_Kp, d_Vp, d_ref, d_got}) cudaFree(p);
         cudaFree(d_pos);
+        cudaFree(d_pages);
     }
 
     printf("PASSED\n");

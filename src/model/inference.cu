@@ -25,6 +25,8 @@
 #include <cstring>
 #include <cfloat>
 #include <cmath>
+#include <algorithm>
+#include <chrono>
 
 // ============================================================
 //  Argmax kernel for greedy sampling
@@ -66,8 +68,8 @@ __device__ __forceinline__ unsigned long long block_max_key(unsigned long long k
 // With d_pos set (graph decode), the winner is written as the next token,
 // token_ids[*d_pos + 1] (when that is inside the buffer), and *d_pos advances,
 // so the next replay of the decode step consumes it. Otherwise into result[0].
-// Batched decode: blockIdx.y is the sequence, with its own logits row, token row
-// (max_seq apart), position and counter; next[b] (if set) gets a copy of the winner.
+// Batched decode: blockIdx.y is the row, with its own logits row, position and counter;
+// token_ids is null and next[b] gets the winner, the row's next input token.
 __global__ void __launch_bounds__(ARGMAX_THREADS)
 argmax_kernel(const half* logits, int n, unsigned long long* partial, unsigned* counter,
               int* result, int* token_ids, int* d_pos, int max_seq, int* next) {
@@ -75,7 +77,7 @@ argmax_kernel(const half* logits, int n, unsigned long long* partial, unsigned* 
     logits += (size_t)b * n;
     partial += b * gridDim.x;
     counter += b;
-    if (d_pos) { d_pos += b; token_ids += (size_t)b * max_seq; }
+    if (d_pos) d_pos += b;
     unsigned long long best = 0;
     int n8 = n / 8;
     for (int v = blockIdx.x * blockDim.x + threadIdx.x; v < n8; v += gridDim.x * blockDim.x) {
@@ -111,7 +113,7 @@ argmax_kernel(const half* logits, int n, unsigned long long* partial, unsigned* 
         int idx = (int)~(unsigned)best;
         if (d_pos) {
             int p = *d_pos;
-            if (p + 1 < max_seq) token_ids[p + 1] = idx;
+            if (token_ids && p + 1 < max_seq) token_ids[p + 1] = idx;
             *d_pos = p + 1;
             if (next) next[b] = idx;
         } else {
@@ -159,7 +161,7 @@ static void launch_qkv_split(half* q, half* k_dst, half* v_dst, const half* qkv,
 //  Buffer allocation / cleanup
 // ============================================================
 
-bool LlamaInference::init(int max_seq_len, int max_batch) {
+bool LlamaInference::init(int max_seq_len, int max_batch, int kv_pages) {
     using C = LlamaConfig;
     if (max_batch < 1 || max_batch > MAX_DECODE_BATCH) {
         fprintf(stderr, "init: max_batch must be 1..%d\n", MAX_DECODE_BATCH);
@@ -167,7 +169,11 @@ bool LlamaInference::init(int max_seq_len, int max_batch) {
     }
     max_seq_ = max_seq_len;
     max_batch_ = max_batch;
-    slot_stride_ = (size_t)max_seq_ * C::kv_dim;
+    page_stride_ = cdiv(max_seq_, KV_PAGE);
+    // A single-sequence run uses the first page_stride_ pages as its contiguous cache
+    kv_pages_ = kv_pages > 0 ? kv_pages : max_batch_ * page_stride_;
+    if (kv_pages_ < page_stride_) kv_pages_ = page_stride_;
+    const size_t pool = (size_t)kv_pages_ * KV_PAGE * C::kv_dim;
     // Prefill uses max_seq rows of activations, a batched decode step max_batch
     const size_t rows = (size_t)(max_seq_ > max_batch ? max_seq_ : max_batch);
 
@@ -199,24 +205,26 @@ bool LlamaInference::init(int max_seq_len, int max_batch) {
     alloc(&buf_.logits_half, (size_t)max_batch_ * C::vocab_size, "logits_half");
 
     // Token IDs, and the decode position / argmax slots
-    alloc_i(&buf_.token_ids, (size_t)max_batch_ * max_seq_, "token_ids");
+    alloc_i(&buf_.token_ids, max_seq_, "token_ids");
     alloc_i(&buf_.d_pos, max_batch_, "d_pos");
     alloc_i(&buf_.d_argmax, max_batch_, "d_argmax");
-    alloc_i(&buf_.d_next, max_batch_, "d_next");
+    alloc_i(&buf_.d_tok, max_batch_, "d_tok");
+    alloc_i(&buf_.d_pages, (size_t)max_batch_ * page_stride_, "d_pages");
     CUDA_CHECK(cudaMalloc(&buf_.d_argmax_partial, (size_t)max_batch_ * ARGMAX_BLOCKS * sizeof(unsigned long long)));
     CUDA_CHECK(cudaMalloc(&buf_.d_argmax_count, max_batch_ * sizeof(unsigned)));
     CUDA_CHECK(cudaMemset(buf_.d_argmax_count, 0, max_batch_ * sizeof(unsigned)));
 
-    // KV Cache: per-layer K and V tensors, one max_seq slot per sequence
+    // KV Cache: per-layer K and V pools, and the prefill staging rows for paged runs
     for (int l = 0; l < C::num_layers; l++) {
-        alloc(&buf_.kv_cache_k[l], max_batch_ * slot_stride_, "kv_cache_k");
-        alloc(&buf_.kv_cache_v[l], max_batch_ * slot_stride_, "kv_cache_v");
+        alloc(&buf_.kv_cache_k[l], pool, "kv_cache_k");
+        alloc(&buf_.kv_cache_v[l], pool, "kv_cache_v");
     }
+    alloc(&buf_.kv_stage_k, (size_t)max_seq_ * C::kv_dim, "kv_stage_k");
+    alloc(&buf_.kv_stage_v, (size_t)max_seq_ * C::kv_dim, "kv_stage_v");
 
     printf("Inference buffers allocated: %.1f MB\n", total / (1024.0 * 1024.0));
-    printf("  KV cache: %.1f MB (%d x %d tokens)\n",
-           (size_t)C::num_layers * 2 * max_batch_ * slot_stride_ * sizeof(half) / (1024.0 * 1024.0),
-           max_batch_, max_seq_);
+    printf("  KV cache: %.1f MB (%d pages of %d positions)\n",
+           (size_t)C::num_layers * 2 * pool * sizeof(half) / (1024.0 * 1024.0), kv_pages_, KV_PAGE);
 
     return true;
 }
@@ -236,7 +244,10 @@ void LlamaInference::cleanup() {
     free_ptr(buf_.token_ids);
     free_ptr(buf_.d_pos);
     free_ptr(buf_.d_argmax);
-    free_ptr(buf_.d_next);
+    free_ptr(buf_.d_tok);
+    free_ptr(buf_.d_pages);
+    free_ptr(buf_.kv_stage_k);
+    free_ptr(buf_.kv_stage_v);
     free_ptr(buf_.d_argmax_partial);
     free_ptr(buf_.d_argmax_count);
 
@@ -260,8 +271,8 @@ void LlamaInference::cleanup() {
 //  Token input
 // ============================================================
 
-void LlamaInference::set_tokens(const int* ids, int count, int offset, int slot) {
-    CUDA_CHECK(cudaMemcpy(buf_.token_ids + (size_t)slot * max_seq_ + offset, ids,
+void LlamaInference::set_tokens(const int* ids, int count, int offset) {
+    CUDA_CHECK(cudaMemcpy(buf_.token_ids + offset, ids,
                            count * sizeof(int), cudaMemcpyHostToDevice));
 }
 
@@ -292,17 +303,19 @@ void LlamaInference::gemm(half* C, const half* A, const half* B, int M, int N, i
 //  On exit:  logits[] has logits for the LAST token
 // ============================================================
 
-void LlamaInference::forward(const LlamaWeights& weights, int seq_len, int start_pos, int slot) {
-    forward_impl(weights, seq_len, start_pos, nullptr, slot);
+void LlamaInference::forward(const LlamaWeights& weights, int seq_len, int start_pos) {
+    forward_impl(weights, seq_len, start_pos, nullptr);
     kv_len_ = start_pos + seq_len;
 }
 
 void LlamaInference::forward_impl(const LlamaWeights& weights, int seq_len, int start_pos,
-                                  const int* d_pos, int slot, int nb) {
+                                  const int* d_pos, int nb, const int* pages) {
     using C = LlamaConfig;
-    const size_t slot0 = (size_t)slot * slot_stride_;
-    auto kv_k = [&](int l) { return buf_.kv_cache_k[l] + slot0; };
-    auto kv_v = [&](int l) { return buf_.kv_cache_v[l] + slot0; };
+    // Paged prefill: K/V go to the staging rows, which the prefill kernels read as a
+    // contiguous cache, and each layer's new rows are then copied into the pages
+    const bool paged_prefill = pages && !d_pos;
+    auto kv_k = [&](int l) { return paged_prefill ? buf_.kv_stage_k : buf_.kv_cache_k[l]; };
+    auto kv_v = [&](int l) { return paged_prefill ? buf_.kv_stage_v : buf_.kv_cache_v[l]; };
 
     int kv_len = start_pos + seq_len;  // total KV length after this pass (host mode)
 
@@ -321,16 +334,18 @@ void LlamaInference::forward_impl(const LlamaWeights& weights, int seq_len, int 
 
     // ---- Step 1: Embedding lookup ----
     // hidden[seq_len, hidden_size] = embedding_table[token_ids[start_pos:]]
-    int* tokens = buf_.token_ids + (size_t)slot * max_seq_;
-    if (nb > 1)
-        launch_embedding(buf_.hidden, weights.embedding, tokens, nb, C::hidden_size, d_pos, max_seq_);
+    if (pages && d_pos)
+        launch_embedding(buf_.hidden, weights.embedding, buf_.d_tok, nb, C::hidden_size);
     else
-        launch_embedding(buf_.hidden, weights.embedding, d_pos ? tokens : tokens + start_pos, seq_len,
-                         C::hidden_size, d_pos);
+        launch_embedding(buf_.hidden, weights.embedding, d_pos ? buf_.token_ids : buf_.token_ids + start_pos,
+                         seq_len, C::hidden_size, d_pos);
 
     // ---- Step 2: Transformer layers ----
     for (int l = 0; l < C::num_layers; l++) {
         const auto& layer = weights.layers[l];
+        if (paged_prefill && start_pos > 0)
+            launch_kv_page_copy(buf_.kv_cache_k[l], buf_.kv_cache_v[l], buf_.kv_stage_k, buf_.kv_stage_v,
+                                pages, 0, start_pos, C::kv_dim, false);
 
         // ========== Attention Block ==========
 
@@ -340,7 +355,8 @@ void LlamaInference::forward_impl(const LlamaWeights& weights, int seq_len, int 
             // 2a–d. One GEMV: RMSNorm in its prologue; the split and RoPE in its
             //       epilogue, Q → q, K/V → the cache rows at the position
             QkvRopeArgs qa{buf_.q, kv_k(l), kv_v(l), d_pos, start_pos,
-                           C::q_dim, C::kv_dim, C::head_dim, C::rope_theta, rope_scaling, slot_stride_};
+                           C::q_dim, C::kv_dim, C::head_dim, C::rope_theta, rope_scaling,
+                           d_pos ? pages : nullptr, page_stride_};
             launch_gemv_qkv_rope(buf_.hidden, layer.qkv_proj, C::hidden_size, qa,
                                  layer.attn_norm, C::rms_norm_eps, nb);
         } else {
@@ -372,7 +388,7 @@ void LlamaInference::forward_impl(const LlamaWeights& weights, int seq_len, int 
                 buf_.attn_out, buf_.q,
                 kv_k(l), kv_v(l),
                 d_pos, max_seq_, C::num_q_heads, C::num_kv_heads, C::head_dim, scale,
-                nb, slot_stride_);
+                nb, pages, page_stride_);
         } else if (use_flash_ && seq_len == 1 &&
             flash_decode_supported(C::num_q_heads, C::num_kv_heads, C::head_dim)) {
             launch_flash_decode(
@@ -397,6 +413,10 @@ void LlamaInference::forward_impl(const LlamaWeights& weights, int seq_len, int 
                 seq_len, kv_len,
                 C::num_q_heads, C::num_kv_heads, C::head_dim, scale);
         }
+
+        if (paged_prefill)
+            launch_kv_page_copy(buf_.kv_cache_k[l], buf_.kv_cache_v[l], buf_.kv_stage_k, buf_.kv_stage_v,
+                                pages, start_pos, kv_len, C::kv_dim, true);
 
         // 2i–j. O projection and residual: hidden += attn_out[seq, q_dim] × W_o
         if (fused) {
@@ -547,13 +567,16 @@ void LlamaInference::graph_decode_finish(int pos, int steps) {
 }
 
 // ============================================================
-//  Batched decode
+//  Batched decode (continuous batching)
 //
-//  nb sequences, each in its own KV slot and token row, step
-//  together: one forward over nb rows (the GEMVs read each weight
-//  once for all rows) and a per-sequence argmax that advances each
-//  d_pos[b] and also writes the token to d_next[b], so the host
-//  copies one small array per step. One graph per batch size.
+//  Each batched row is one sequence: its position d_pos[b], its
+//  current token d_tok[b] and row b of the page table. A step is one
+//  forward over the rows (the GEMVs read each weight once for all of
+//  them) and a per-row argmax that advances d_pos[b] and writes the
+//  next token to d_tok[b], which the host copies back. One graph per
+//  row count. Between steps the host can end sequences, free their
+//  pages, and prefill new ones into free rows; it then rewrites the
+//  rows' state and continues with the new row count.
 // ============================================================
 
 bool LlamaInference::batch_supported() const {
@@ -566,8 +589,8 @@ bool LlamaInference::batch_supported() const {
 }
 
 void LlamaInference::batch_step(const LlamaWeights& weights, int nb) {
-    forward_impl(weights, 1, 0, buf_.d_pos, 0, nb);
-    launch_argmax(nullptr, buf_.token_ids, buf_.d_pos, max_seq_, nb, buf_.d_next);
+    forward_impl(weights, 1, 0, buf_.d_pos, nb, buf_.d_pages);
+    launch_argmax(nullptr, nullptr, buf_.d_pos, max_seq_, nb, buf_.d_tok);
 }
 
 bool LlamaInference::batch_graph_ready(const LlamaWeights& weights, int nb) {
@@ -588,36 +611,14 @@ bool LlamaInference::batch_graph_ready(const LlamaWeights& weights, int nb) {
     return true;
 }
 
-void LlamaInference::batch_start(const LlamaWeights& weights, const int* first_tokens, const int* pos, int nb) {
-    if (nb < 1 || nb > max_batch_ || !batch_supported()) {
-        fprintf(stderr, "decode_batch: nb must be 1..%d (init max_batch) on the fused decode path\n", max_batch_);
-        exit(1);
-    }
-    if (use_graph_) batch_graph_ready(weights, nb);
-    if (!h_batch_) CUDA_CHECK(cudaMallocHost(&h_batch_, 4 * MAX_DECODE_BATCH * sizeof(int)));
-    for (auto& e : events_)
-        if (!e) { cudaEvent_t ev; CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming)); e = ev; }
+void LlamaInference::batch_launch(const LlamaWeights& weights, int k, int nb) {
     cudaStream_t s = cudaStreamPerThread;
-    int* h_pos = h_batch_ + 2 * MAX_DECODE_BATCH;
-    int* h_first = h_pos + MAX_DECODE_BATCH;
-    for (int b = 0; b < nb; b++) { h_pos[b] = pos[b]; h_first[b] = first_tokens[b]; }
-    for (int b = 0; b < nb; b++)
-        CUDA_CHECK(cudaMemcpyAsync(buf_.token_ids + (size_t)b * max_seq_ + pos[b], &h_first[b], sizeof(int),
-                                   cudaMemcpyHostToDevice, s));
-    CUDA_CHECK(cudaMemcpyAsync(buf_.d_pos, h_pos, nb * sizeof(int), cudaMemcpyHostToDevice, s));
-    CUDA_CHECK(cudaStreamSynchronize(s));
-}
-
-void LlamaInference::batch_launch(const LlamaWeights& weights, int k, int nb, bool copy_out) {
-    cudaStream_t s = cudaStreamPerThread;
-    if (use_graph_ && batch_exec_[nb]) CUDA_CHECK(cudaGraphLaunch((cudaGraphExec_t)batch_exec_[nb], s));
-    else                               batch_step(weights, nb);
-    if (copy_out) {
-        // d_next is rewritten by step k + 1, which is enqueued after this copy
-        CUDA_CHECK(cudaMemcpyAsync(h_batch_ + (k & 1) * MAX_DECODE_BATCH, buf_.d_next, nb * sizeof(int),
-                                   cudaMemcpyDeviceToHost, s));
-        CUDA_CHECK(cudaEventRecord((cudaEvent_t)events_[k & 1], s));
-    }
+    if (use_graph_ && batch_graph_ready(weights, nb)) CUDA_CHECK(cudaGraphLaunch((cudaGraphExec_t)batch_exec_[nb], s));
+    else                                              batch_step(weights, nb);
+    // d_tok is rewritten by step k + 1, which is enqueued after this copy
+    CUDA_CHECK(cudaMemcpyAsync(h_batch_ + (k & 1) * MAX_DECODE_BATCH, buf_.d_tok, nb * sizeof(int),
+                               cudaMemcpyDeviceToHost, s));
+    CUDA_CHECK(cudaEventRecord((cudaEvent_t)events_[k & 1], s));
 }
 
 const int* LlamaInference::batch_wait(int k) {
@@ -625,8 +626,126 @@ const int* LlamaInference::batch_wait(int k) {
     return h_batch_ + (k & 1) * MAX_DECODE_BATCH;
 }
 
-void LlamaInference::batch_finish() {
+LlamaInference::BatchStats LlamaInference::generate_batch(
+        const LlamaWeights& weights, const std::vector<std::vector<int>>& prompts, const std::vector<int>& max_new,
+        int max_rows, const std::function<bool(int, int)>& on_token, bool refill) {
+    if (max_rows < 1 || max_rows > max_batch_ || !batch_supported()) {
+        fprintf(stderr, "generate_batch: max_rows must be 1..%d (init max_batch) on the fused decode path\n",
+                max_batch_);
+        exit(1);
+    }
+    if (!h_batch_) CUDA_CHECK(cudaMallocHost(&h_batch_, 2 * MAX_DECODE_BATCH * sizeof(int)));
+    for (auto& e : events_)
+        if (!e) { cudaEvent_t ev; CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming)); e = ev; }
+
+    struct Row {
+        int seq, pos, tok;
+        int left;                // tokens still to produce; 0 = finished
+        std::vector<int> pages;
+    };
+    std::vector<Row> rows;
+    std::vector<int> free_pages;
+    for (int p = kv_pages_ - 1; p >= 0; p--) free_pages.push_back(p);
+    BatchStats st;
+    int next = 0;
+    const int n = (int)prompts.size();
+
+    // Prefill waiting prompts into free rows, while their pages fit in the pool
+    auto admit = [&]() {
+        if (!refill && !rows.empty()) return;
+        while ((int)rows.size() < max_rows && next < n) {
+            const std::vector<int>& p = prompts[next];
+            const int len = (int)p.size();
+            const int budget = std::min(max_new[next], max_seq_ - len);
+            if (len < 1 || budget < 1) {
+                fprintf(stderr, "generate_batch: prompt %d (%d tokens) skipped, max_seq is %d\n", next, len, max_seq_);
+                next++;
+                continue;
+            }
+            const int need = cdiv(len + budget, KV_PAGE);
+            if ((int)free_pages.size() < need) {
+                if (rows.empty()) {
+                    fprintf(stderr, "generate_batch: prompt %d needs %d KV pages, the pool has %d\n", next, need, kv_pages_);
+                    exit(1);
+                }
+                return;
+            }
+            Row r{next++, len, 0, budget, {}};
+            for (int i = 0; i < need; i++) { r.pages.push_back(free_pages.back()); free_pages.pop_back(); }
+            st.peak_pages = std::max(st.peak_pages, kv_pages_ - (int)free_pages.size());
+
+            auto t0 = std::chrono::high_resolution_clock::now();
+            int* d_row = buf_.d_pages + rows.size() * page_stride_;
+            CUDA_CHECK(cudaMemcpy(d_row, r.pages.data(), need * sizeof(int), cudaMemcpyHostToDevice));
+            set_tokens(p.data(), len, 0);
+            forward_impl(weights, len, 0, nullptr, 1, d_row);
+            r.tok = sample_greedy(1);
+            st.prefill_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+
+            r.left--;
+            if (!on_token(r.seq, r.tok)) r.left = 0;
+            if (r.left == 0) free_pages.insert(free_pages.end(), r.pages.rbegin(), r.pages.rend());
+            else             rows.push_back(std::move(r));
+        }
+    };
+
+    std::vector<int> h_pos, h_tok, h_pages;
+    for (;;) {
+        admit();
+        if (rows.empty()) break;
+        const int nb = (int)rows.size();
+
+        // Rows are packed 0..nb-1: rewrite every row's state
+        h_pos.assign(nb, 0); h_tok.assign(nb, 0); h_pages.assign((size_t)nb * page_stride_, 0);
+        for (int b = 0; b < nb; b++) {
+            h_pos[b] = rows[b].pos;
+            h_tok[b] = rows[b].tok;
+            std::copy(rows[b].pages.begin(), rows[b].pages.end(), h_pages.begin() + (size_t)b * page_stride_);
+        }
+        CUDA_CHECK(cudaMemcpy(buf_.d_pos, h_pos.data(), nb * sizeof(int), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(buf_.d_tok, h_tok.data(), nb * sizeof(int), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(buf_.d_pages, h_pages.data(), h_pages.size() * sizeof(int), cudaMemcpyHostToDevice));
+
+        // Two deep, as in decode_greedy: the next step is enqueued before the previous
+        // one's tokens are waited for. Stop enqueuing when a row ends; the steps already
+        // enqueued still give tokens to the rows that go on.
+        bool ended = false;
+        auto deliver = [&](const int* t) {
+            for (int b = 0; b < nb; b++) {
+                Row& r = rows[b];
+                if (r.left == 0) continue;
+                r.pos++;
+                r.tok = t[b];
+                r.left--;
+                if (!on_token(r.seq, r.tok)) r.left = 0;
+                if (r.left == 0) ended = true;
+            }
+        };
+        int launched = 0, waited = 0;
+        while (!ended) {
+            while (launched - waited < 2) {
+                bool more = false;   // does a row need more tokens than the steps in flight give?
+                for (const Row& r : rows) more |= r.left > launched - waited;
+                if (!more) break;
+                batch_launch(weights, launched++, nb);
+            }
+            if (waited == launched) break;
+            deliver(batch_wait(waited++));
+        }
+        while (waited < launched) deliver(batch_wait(waited++));
+        st.steps += launched;
+        st.row_steps += launched * nb;
+
+        // Free the ended rows' pages; the rest keep their order
+        std::vector<Row> keep;
+        for (Row& r : rows) {
+            if (r.left == 0) free_pages.insert(free_pages.end(), r.pages.rbegin(), r.pages.rend());
+            else             keep.push_back(std::move(r));
+        }
+        rows.swap(keep);
+    }
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    return st;
 }
 
 // ============================================================

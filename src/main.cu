@@ -4,8 +4,8 @@
 //  End-to-end: load model → tokenize → prefill → decode → print
 //
 //  Usage: ./llama_inference <model_dir> "prompt text" [max_tokens]
-//         ./llama_inference <model_dir> @prompts.txt [max_tokens]
-//    @file: one prompt per line, up to MAX_DECODE_BATCH, decoded as one batch
+//         ./llama_inference <model_dir> @prompts.txt [max_tokens] [rows] [kv_pages]
+//    @file: one prompt per line, continuous batching over up to MAX_DECODE_BATCH rows
 //
 //  model_dir should contain:
 //    - model.safetensors (or model-00001-of-*.safetensors)
@@ -24,6 +24,7 @@
 #include <string>
 #include <vector>
 #include <chrono>
+#include <algorithm>
 #include <fstream>
 
 static void print_gpu_info() {
@@ -43,12 +44,14 @@ static void print_config() {
            C::intermediate_size, C::vocab_size);
 }
 
-static int run_batch(const std::string& model_dir, const std::string& path, int max_new_tokens);
+static int run_batch(const std::string& model_dir, const std::string& path, int max_new_tokens,
+                     int rows, int kv_pages);
 
 int main(int argc, char** argv) {
     // ---- Parse arguments ----
     if (argc < 3) {
         fprintf(stderr, "Usage: %s <model_dir> \"prompt\" [max_tokens]\n", argv[0]);
+        fprintf(stderr, "       %s <model_dir> @prompts.txt [max_tokens] [rows] [kv_pages]\n", argv[0]);
         fprintf(stderr, "  model_dir: directory with model.safetensors and tokenizer.json\n");
         fprintf(stderr, "  prompt: input text\n");
         fprintf(stderr, "  max_tokens: max new tokens to generate (default: 128)\n");
@@ -58,7 +61,9 @@ int main(int argc, char** argv) {
     std::string model_dir = argv[1];
     std::string prompt = argv[2];
     int max_new_tokens = (argc > 3) ? atoi(argv[3]) : 128;
-    if (!prompt.empty() && prompt[0] == '@') return run_batch(model_dir, prompt.substr(1), max_new_tokens);
+    if (!prompt.empty() && prompt[0] == '@')
+        return run_batch(model_dir, prompt.substr(1), max_new_tokens, argc > 4 ? atoi(argv[4]) : 0,
+                         argc > 5 ? atoi(argv[5]) : 0);
 
     printf("=== CUDA LLM Inference Engine ===\n");
     print_gpu_info();
@@ -196,28 +201,44 @@ int main(int argc, char** argv) {
 }
 
 // ============================================================
-//  Batch mode: every prompt is prefilled into its own KV slot,
-//  then all of them decode together, one token each per step.
+//  Batch mode (continuous batching): one prompt per line, any
+//  number of them, decoded up to `rows` at a time (default
+//  min(prompts, MAX_DECODE_BATCH)); a finished sequence's row goes
+//  to the next prompt. A line "N<tab>prompt" caps that prompt at N
+//  new tokens (default max_tokens). kv_pages sizes the KV pool
+//  (default: rows · max_seq positions). LLAMA_STATIC_BATCH=1 admits
+//  prompts only when every row has ended, for comparison.
 // ============================================================
-
-static int run_batch(const std::string& model_dir, const std::string& path, int max_new_tokens) {
+static int run_batch(const std::string& model_dir, const std::string& path, int max_new_tokens,
+                     int rows, int kv_pages) {
     std::vector<std::string> prompts;
+    std::vector<int> budget;
     {
         std::ifstream f(path);
         if (!f) { fprintf(stderr, "Cannot open %s\n", path.c_str()); return 1; }
         std::string line;
         while (std::getline(f, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (!line.empty()) prompts.push_back(line);
+            if (line.empty()) continue;
+            int cap = max_new_tokens;
+            size_t tab = line.find('\t');
+            if (tab != std::string::npos && tab > 0 && line.find_first_not_of("0123456789") == tab) {
+                cap = std::min(cap, atoi(line.c_str()));
+                line = line.substr(tab + 1);
+            }
+            prompts.push_back(line);
+            budget.push_back(cap);
         }
     }
-    const int nb = (int)prompts.size();
-    if (nb < 1 || nb > MAX_DECODE_BATCH) {
-        fprintf(stderr, "Batch mode takes 1..%d prompts, got %d\n", MAX_DECODE_BATCH, nb);
-        return 1;
-    }
+    const int n = (int)prompts.size();
+    if (n < 1) { fprintf(stderr, "No prompts in %s\n", path.c_str()); return 1; }
+    const char* static_batch = getenv("LLAMA_STATIC_BATCH");
+    const bool refill = !(static_batch && static_batch[0] == '1');
+    if (rows <= 0) rows = std::min(n, MAX_DECODE_BATCH);
+    if (rows > MAX_DECODE_BATCH) { fprintf(stderr, "rows must be 1..%d\n", MAX_DECODE_BATCH); return 1; }
 
-    printf("=== CUDA LLM Inference Engine (batch of %d) ===\n", nb);
+    printf("=== CUDA LLM Inference Engine (%d prompts, %d rows, %s batching) ===\n", n, rows,
+           refill ? "continuous" : "static");
     print_gpu_info();
     print_config();
 
@@ -226,15 +247,16 @@ static int run_batch(const std::string& model_dir, const std::string& path, int 
         fprintf(stderr, "Failed to load tokenizer: %s\n", tokenizer.error().c_str());
         return 1;
     }
-    std::vector<std::vector<int>> toks(nb);
+    std::vector<std::vector<int>> toks(n);
     int longest = 0;
-    for (int b = 0; b < nb; b++) {
-        toks[b] = tokenizer.encode(prompts[b], /*add_bos=*/true);
-        longest = std::max(longest, (int)toks[b].size());
+    for (int i = 0; i < n; i++) {
+        toks[i] = tokenizer.encode(prompts[i], /*add_bos=*/true);
+        longest = std::max(longest, (int)toks[i].size());
     }
     if (longest + max_new_tokens > LlamaConfig::max_seq_len) {
         max_new_tokens = LlamaConfig::max_seq_len - longest;
         printf("Warning: clamped to %d new tokens (max_seq=%d)\n", max_new_tokens, LlamaConfig::max_seq_len);
+        for (int& b : budget) b = std::min(b, max_new_tokens);
     }
     if (max_new_tokens < 1) { fprintf(stderr, "Prompt too long\n"); return 1; }
 
@@ -246,54 +268,39 @@ static int run_batch(const std::string& model_dir, const std::string& path, int 
     }
 
     LlamaInference engine;
-    if (!engine.init(longest + max_new_tokens, nb)) return 1;
+    if (!engine.init(longest + max_new_tokens, rows, kv_pages)) return 1;
     const char* no_graph = getenv("LLAMA_NO_GRAPH");
     engine.set_use_graph(!(no_graph && no_graph[0] == '1'));
-    printf("Decode graph (batch %d): %s\n\n", nb, engine.prepare_batch_graph(weights, nb) ? "captured" : "off");
+    bool graphs = true;
+    for (int nb = 1; nb <= rows; nb++) graphs &= engine.prepare_batch_graph(weights, nb);
+    printf("Decode graphs (1..%d rows): %s\n\n", rows, graphs ? "captured" : "off");
 
-    // Prefill one sequence at a time, each into its slot; the first token comes from its logits
-    std::vector<int> first(nb), pos(nb);
-    std::vector<std::vector<int>> gen(nb);
-    std::vector<bool> done(nb, false);
-    double prefill_ms = 0;
-    for (int b = 0; b < nb; b++) {
-        int n = (int)toks[b].size();
-        engine.set_tokens(toks[b].data(), n, 0, b);
-        auto t0 = std::chrono::high_resolution_clock::now();
-        engine.forward(weights, n, 0, b);
-        first[b] = engine.sample_greedy(1);
-        prefill_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
-        pos[b] = n;
-        if (first[b] == tokenizer.eos_id()) done[b] = true;
-        else gen[b].push_back(first[b]);
-    }
-
+    std::vector<std::vector<int>> gen(n);
+    std::vector<bool> eos(n, false);
     auto t0 = std::chrono::high_resolution_clock::now();
-    int steps = engine.decode_batch(weights, first.data(), pos.data(), nb, max_new_tokens,
-        [&](int, const int* t) {
-            bool any = false;
-            for (int b = 0; b < nb; b++) {
-                if (done[b]) continue;
-                if (t[b] == tokenizer.eos_id()) { done[b] = true; continue; }
-                gen[b].push_back(t[b]);
-                any = true;
-            }
-            return any;
-        });
-    double decode_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+    LlamaInference::BatchStats st = engine.generate_batch(weights, toks, budget, rows,
+        [&](int i, int token) {
+            if (token == tokenizer.eos_id()) { eos[i] = true; return false; }
+            gen[i].push_back(token);
+            return true;
+        }, refill);
+    double total_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+    double decode_ms = total_ms - st.prefill_ms;
 
     int total = 0;
-    for (int b = 0; b < nb; b++) {
+    for (int i = 0; i < n; i++) {
         std::string text;
-        for (int id : gen[b]) text += tokenizer.decode_token(id);
-        printf("--- [%d] %d prompt tokens, %zu generated%s\n%s%s\n\n", b, (int)toks[b].size(), gen[b].size(),
-               done[b] ? " [EOS]" : "", prompts[b].c_str(), text.c_str());
-        total += (int)gen[b].size();
+        for (int id : gen[i]) text += tokenizer.decode_token(id);
+        printf("--- [%d] %d prompt tokens, %zu generated%s\n%s%s\n\n", i, (int)toks[i].size(), gen[i].size(),
+               eos[i] ? " [EOS]" : "", prompts[i].c_str(), text.c_str());
+        total += (int)gen[i].size();
     }
-    printf("=== Performance (batch %d) ===\n", nb);
-    printf("Prefill:  %.1f ms for %d prompts\n", prefill_ms, nb);
-    printf("Decode:   %d steps in %.1f ms = %.1f steps/s, %d tokens = %.1f tok/s\n",
-           steps, decode_ms, steps / (decode_ms / 1000.0), total, total / (decode_ms / 1000.0));
+    printf("=== Performance (%d prompts, %d rows, %s batching) ===\n", n, rows, refill ? "continuous" : "static");
+    printf("Prefill:  %.1f ms for %d prompts\n", st.prefill_ms, n);
+    printf("Decode:   %d steps in %.1f ms = %.1f steps/s, %.2f rows per step\n", st.steps, decode_ms,
+           st.steps / (decode_ms / 1000.0), st.steps ? (double)st.row_steps / st.steps : 0.0);
+    printf("KV pool:  peak %d of %d pages (%d positions each)\n", st.peak_pages, engine.kv_pages(), KV_PAGE);
+    printf("Total:    %d tokens in %.1f ms = %.1f tok/s\n", total, total_ms, total / (total_ms / 1000.0));
 
     engine.cleanup();
     loader.free_weights(weights);

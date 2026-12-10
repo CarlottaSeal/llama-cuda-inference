@@ -25,7 +25,10 @@ v5), and the projections use a block-tiled `mma.sync` GEMM at 70–78 TFLOPS, so
 takes ~53 ms, down from ~715 ms; see [Performance](#performance). Up to 8 prompts can also
 decode as one batch, each weight read once per step for all of them: 8 sequences produce ~1770
 tok/s together (6.3× one sequence), and each one's output is identical to running it alone; see
-[Batched decode](#batched-decode).
+[Batched decode](#batched-decode). The KV cache is paged and batch mode is continuous: a
+finished sequence's row and pages go to the next prompt, 1.43× the throughput of static batches
+on a workload with mixed output lengths; see
+[Paged KV cache and continuous batching](#paged-kv-cache-and-continuous-batching).
 
 ## Architecture
 
@@ -272,7 +275,7 @@ token also needs "Read contents of gated repos you can access" enabled.
 ### Run Inference
 ```bash
 ./llama_inference ./models/Llama-3.2-1B "The future of AI is" 256
-./llama_inference ./models/Llama-3.2-1B @prompts.txt 256    # batched decode: one prompt per line, up to 8
+./llama_inference ./models/Llama-3.2-1B @prompts.txt 256    # continuous batching: one prompt per line, 8 rows
 ```
 
 ### Run Tests
@@ -304,10 +307,11 @@ The first version transposed each weight into a scratch buffer on every forward:
 
 ### KV Cache Layout
 ```
-kv_cache_k[layer]: [max_batch, max_seq_len, num_kv_heads × head_dim]
-kv_cache_v[layer]: [max_batch, max_seq_len, num_kv_heads × head_dim]
+kv_cache_k[layer]: [kv_pages, 32, num_kv_heads × head_dim]
+kv_cache_v[layer]: [kv_pages, 32, num_kv_heads × head_dim]
+d_pages:           [max_batch, max_seq_len / 32]   page table of the batched rows
 ```
-Separate K/V per layer, one `max_seq_len` slot per sequence (a single prompt uses slot 0). During prefill, positions `[0, seq_len)` of the slot are filled. During decode, position `[kv_len]` is appended. The attention kernel reads `[0, kv_len)` of each slot regardless of mode.
+Separate K/V per layer. A single prompt uses the first `max_seq_len` positions of the pool as one contiguous cache: during prefill, positions `[0, seq_len)` are filled; during decode, position `[kv_len]` is appended; the attention kernel reads `[0, kv_len)`. In batch mode each sequence's positions live in its own pages, listed in its row of the page table; see [Paged KV cache and continuous batching](#paged-kv-cache-and-continuous-batching).
 
 ### Hand-Written JSON Parser
 Both safetensors headers and tokenizer.json use a minimal hand-written JSON parser. This avoids the nlohmann/json dependency (300K+ lines) for parsing two specific, well-defined JSON structures.
@@ -949,7 +953,7 @@ sequences together: each prompt is prefilled into its own KV slot, then every st
 forward over all of them, one token per sequence, with the weights read once.
 
 ```bash
-./llama_inference ./models/Llama-3.2-1B @prompts.txt 256    # one prompt per line, up to 8
+./llama_inference ./models/Llama-3.2-1B @prompts.txt 256    # one prompt per line, 8 rows
 ```
 
 - **GEMV over NB rows.** `gemv_kernel<EPI, NORM, NB>`, NB = 1..8: each thread loads a weight
@@ -1024,8 +1028,77 @@ nb = 2, 3, 5 and 8 against one row at a time, bit for bit. `compute-sanitizer` m
 ./bench_gemv [nb ...]   # default 1 2 4 8
 ```
 
-This is static batching: all prompts are prefilled first, one at a time, and step together until
-the run ends; a finished sequence keeps its slot, and every slot reserves `max_seq` positions.
+The numbers above were measured with fixed KV slots and static batching (`d6f8a2e`); the next
+section replaced both.
+
+### Paged KV cache and continuous batching
+
+With fixed slots, a batch is only as busy as its longest sequence: when sequences want different
+numbers of tokens, the rows that finish early sit idle until the whole batch ends, and every
+slot reserves `max_seq` positions whatever the sequence needs. The KV cache is now a pool of
+32-position pages with a page table per batched row, and batch mode is continuous: when a
+sequence ends, its pages go back to the pool and the next prompt is prefilled into its row.
+
+```bash
+./llama_inference ./models/Llama-3.2-1B @prompts.txt 400 8         # 8 rows, any number of prompts
+./llama_inference ./models/Llama-3.2-1B @prompts.txt 400 8 112     # KV pool of 112 pages
+LLAMA_STATIC_BATCH=1 ./llama_inference ./models/Llama-3.2-1B @prompts.txt 400 8   # static, for A/B
+```
+
+A line `N<tab>prompt` caps that prompt at N new tokens.
+
+- **Pages.** Each layer's K and V pool is `[pages, 32, kv_dim]`; row b's position p is in page
+  `pages[b][p / 32]`. A page is the size of a decode attention tile (32 positions, one per lane),
+  so the kernel looks up one page per tile and the inner loops are unchanged; the QKV + RoPE
+  epilogue looks up the page of the position it writes.
+- **Prefill.** The prefill kernels read the cache as contiguous rows, so a paged prefill writes
+  K/V into one layer's worth of staging rows, runs attention on them as before, then copies the
+  new rows into the sequence's pages (`launch_kv_page_copy`, one 16-byte load per thread per
+  chunk).
+- **Scheduler** (`generate_batch`, host side). A prompt is admitted when a row is free and the
+  pool has pages for its prompt plus its token budget. It is prefilled alone and its first token
+  sampled, then it joins the batched steps. Steps run two deep as in single-sequence decode; when
+  a row ends, no further step is enqueued, the one already in flight is collected, ended rows
+  free their pages, the survivors are packed into rows 0..n-1, and the rows' positions, tokens
+  and page tables are uploaded again. Each row count has its own CUDA graph, captured before the
+  run.
+
+The paged decode step costs the same as the slot layout: 8 short prompts for 1000 tokens, 3
+interleaved runs each, 220.6–221.7 steps/s with slots (`d6f8a2e`) and 220.7–223.5 paged. The
+single-sequence path does not use pages, and its output and speed are unchanged (1000 tokens,
+279.1–284.0 tok/s before and 278.9–283.4 after).
+
+Workload: 32 prompts (30 short, two of ~500 tokens), each with a token budget drawn uniformly
+from 16 to 400 (fixed seed, 5868 in total, 5579 generated after EOS), 8 rows, 2 runs each:
+
+| | static | continuous | continuous, 112 pages | continuous, 64 pages |
+|---|---|---|---|---|
+| batched steps | 1385 | 877 | 877 | 1021 |
+| rows per step | 4.03 | 6.36 | 6.36 | 5.47 |
+| steps/s | 259–261 | 238–241 | 238 | 245 |
+| total tok/s (incl. prefill) | 1005–1010 | **1432–1446** | 1433 | 1276 |
+| peak KV pages | 73 | 111 | 111 | 64 |
+
+Static batching steps faster (fewer rows per step) but runs 58% more steps, because each wave
+waits for its longest budget; continuous batching keeps 6.4 rows busy on average and gets 1.43×
+the throughput. It does not reach 8 rows on average because the queue runs dry at the end and
+the last sequences finish alone. With slots, 8 rows would reserve 248 pages (8 × the longest
+prompt plus 400 tokens); the continuous run never holds more than 111, and with the pool capped at
+112 it runs the same steps. At 64 pages admission waits for pages, rows per step drop to 5.5,
+and throughput to 1276 tok/s.
+
+Every sequence's output is identical to running it alone: the 32-prompt workload continuous,
+static, without graphs, and with 112 and 64 pages; and 12 prompts (one of ~1400 tokens) at 200
+tokens with 4 and 8 rows, without graphs, and with 64 pages. The unit test now builds each
+sequence's cache in pages scattered through the pool (`launch_kv_page_copy`) and compares the
+paged QKV + RoPE writes and paged decode attention with one contiguous sequence at a time, bit
+for bit. `compute-sanitizer` memcheck: 0 errors on the 32-prompt run with 64 pages (graph and
+eager) and on the tests; racecheck 0 hazards on the tests.
+
+What this does not do: a prompt's pages for its whole budget are taken at admission (no
+preemption, so a sequence can never run out mid-decode); a prefill runs alone between steps,
+so the other rows wait for it (211 ms of prefill in the 3.9 s run); and the pipeline is drained
+whenever a row ends or joins.
 
 ## Known Optimization Opportunities
 
@@ -1046,6 +1119,7 @@ Done:
 - **Prefill GEMM tail** (see [Prefill GEMM tail (stream-K)](#prefill-gemm-tail-stream-k)): the tiles of a partial last wave are split along k over all slots, last-arriving block sums the parts in a fixed order. Prefill −16% at 1027 tokens, −12–13% at 134 and 514, −5% at 1996.
 - **Decode attention merge** (see [Split-KV Decode Attention](#split-kv-decode-attention)): the last block loads all split partials up front instead of one split at a time, same summation order, bit-identical. 25.6 → 12.8 µs per layer at kv_len ~1900; +3% decode at 1000 tokens.
 - **Batched decode** (see [Batched decode](#batched-decode)): up to 8 sequences per step, each weight read once for all of them, each sequence's output identical to running it alone. 8 sequences: ~1770 tok/s, 6.3× one sequence.
+- **Paged KV cache and continuous batching** (see [Paged KV cache and continuous batching](#paged-kv-cache-and-continuous-batching)): 32-position KV pages with a page table per row; a finished sequence's row and pages go to the next prompt. 32 prompts with mixed budgets: 1005 → ~1440 tok/s against static batches, peak KV 111 pages instead of 248 reserved; same step cost, every output identical to running alone.
 
 Not implemented yet, in the order the measurements suggest:
 
@@ -1058,14 +1132,14 @@ Not implemented yet, in the order the measurements suggest:
 
 2. **KV Cache quantization** — INT8/FP8 K/V would halve the cache and the bytes decode attention reads. Measured, the gain here is small: at kv_len ~1900 decode attention is ~12.8 µs per layer, ~5% of a step, and runs at ~300 GB/s, so it is not limited by bytes yet; the whole cache at 2048 positions is 64 MB. It would also end the token-for-token match with HF. With batched decode, attention is ~7% of a B = 8 step (302 of 4322 µs at short contexts); it grows with context length and batch size.
 
-3. **PagedAttention and continuous batching** — Batched decode gives every sequence a fixed `max_seq` slot, and a finished sequence holds its slot until the run ends. Paged K/V blocks with a per-sequence block table would size each sequence's cache to its length, and would let a new prompt join a running batch when another one finishes.
+3. **Scheduling around prefill** — In continuous batching a new prompt's prefill runs alone while the other rows wait, and pages for its whole budget are taken up front. Chunked prefill mixed into decode steps, and growing a sequence's pages as it decodes (with preemption when the pool runs out), are the next steps.
 
 4. **Speculative decoding** — A smaller draft model proposes tokens, and the full model verifies them in parallel. Reported to give 2–3× effective decode speedup.
 
 ## Limitations
 
 - Greedy decoding only (`sample_top_p` is a stub that falls back to greedy).
-- Batched decode is static, up to 8 sequences: prompts are prefilled one at a time before decoding starts, and no sequence can join or leave a running batch.
+- Batch mode runs up to 8 rows. A prompt's KV pages for its whole budget are reserved when it is admitted, and its prefill pauses the other rows' decoding.
 - Model shape is hardcoded in `llama_config.h` for Llama 3.2 1B, with `max_seq_len` = 2048.
 - Special-token strings in the prompt text (e.g. a literal `<|eot_id|>`) are tokenized as plain text; HF matches them as added tokens first.
 

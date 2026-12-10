@@ -13,9 +13,18 @@ void launch_silu_mul(half* out, const half* gate, const half* up, int n);
 // Batched decode: up to this many sequences, one token each, per decode step.
 constexpr int MAX_DECODE_BATCH = 8;
 
+// Paged KV cache: the pool of each layer's K (and V) is [pages, KV_PAGE, kv_dim]. Sequence b's
+// position p lives in pool row pages[b·page_stride + p / KV_PAGE]·KV_PAGE + p % KV_PAGE.
+// A multiple of the decode attention tile (32), so a tile never crosses a page.
+constexpr int KV_PAGE = 32;
+
+// Copy KV rows [row0, row1) of one sequence between contiguous K/V ([rows, kv_dim]) and
+// the paged pools: to_pages scatters k/v into the pages, otherwise gathers them back.
+void launch_kv_page_copy(half* pool_k, half* pool_v, half* k, half* v, const int* pages,
+                         int row0, int row1, int kv_dim, bool to_pages);
+
 // d_offset (optional, device): token i is read from token_ids[*d_offset + i].
-// With batch_stride > 0 (batched decode), row i is token_ids[i * batch_stride + d_offset[i]].
-void launch_embedding(half* out, const half* table, const int* token_ids, int seq_len, int hidden_size, const int* d_offset = nullptr, int batch_stride = 0);
+void launch_embedding(half* out, const half* table, const int* token_ids, int seq_len, int hidden_size, const int* d_offset = nullptr);
 
 // --- M2: Reduction kernels ---
 void launch_rmsnorm(half* out, const half* x, const half* weight, int rows, int cols, float eps);
@@ -63,8 +72,8 @@ void launch_gemv_residual(half* y, const half* x, const half* W, int N, int K, i
 // W_qkv [K, q_dim + 2·kv_dim], then Q (rotated) → q, K (rotated) → k_cache row pos,
 // V → v_cache row pos, with pos = *d_pos if set, else start_pos. Same result as
 // launch_gemv into qkv, the QKV split and launch_rope. Needs head_dim == 64.
-// With nb rows, row b is sequence b: Q → q + b·q_dim, K/V → the caches + b·cache_stride,
-// at position d_pos[b].
+// With nb rows, row b is sequence b: Q → q + b·q_dim, K/V at position d_pos[b]. With
+// pages set, k_cache/v_cache are the paged pools and row b uses page table row b.
 struct QkvRopeArgs {
     half* q;
     half* k_cache;      // [max_seq, kv_dim]
@@ -74,7 +83,8 @@ struct QkvRopeArgs {
     int q_dim, kv_dim, head_dim;
     float theta;
     RopeScaling scaling;
-    size_t cache_stride = 0;   // elements between sequences' caches
+    const int* pages = nullptr;   // [nb, page_stride] page table (paged pools), or contiguous
+    int page_stride = 0;
 };
 bool gemv_qkv_rope_supported(int q_dim, int kv_dim, int head_dim);
 void launch_gemv_qkv_rope(const half* x, const half* W_qkv, int K, const QkvRopeArgs& a,
@@ -105,6 +115,6 @@ void launch_flash_decode(half* out, const half* Q, const half* K, const half* V,
 // Same, with kv_len = *d_pos + 1 read on the device: the grid is sized for max_kv_len,
 // so one launch configuration serves every position (for CUDA Graph replay). Splits past
 // kv_len contribute nothing; for max_kv_len <= 2048 the result is bit-identical to the
-// host-kv_len launch. nb sequences: sequence b reads Q/writes out at b·q_dim, its K/V at
-// K/V + b·cache_stride, and kv_len = d_pos[b] + 1.
-void launch_flash_decode_dev(half* out, const half* Q, const half* K, const half* V, const int* d_pos, int max_kv_len, int num_q_heads, int num_kv_heads, int head_dim, float scale, int nb = 1, size_t cache_stride = 0);
+// host-kv_len launch. nb sequences: sequence b reads Q/writes out at b·q_dim, kv_len =
+// d_pos[b] + 1, and with pages set K/V are the paged pools read through page table row b.
+void launch_flash_decode_dev(half* out, const half* Q, const half* K, const half* V, const int* d_pos, int max_kv_len, int num_q_heads, int num_kv_heads, int head_dim, float scale, int nb = 1, const int* pages = nullptr, int page_stride = 0);

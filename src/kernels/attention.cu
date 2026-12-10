@@ -339,7 +339,9 @@ __global__ void flash_attention_gqa_kernel(
 //  over splits for m/l, 8 splits × 4 heads of O per batch): read
 //  one split at a time it was ~18 of the ~26 us at kv_len ~1900.
 //  Batched decode: gridDim.z is the sequence, each with its own Q/O
-//  rows, KV slot, length (d_pos[b] + 1), workspace and counters.
+//  rows, length (d_pos[b] + 1), workspace and counters, and with a
+//  page table its own pages: a 32-position tile lies inside one page,
+//  so each tile looks up one page.
 // ============================================================
 
 constexpr int FD_D = 64;            // head_dim
@@ -348,6 +350,7 @@ constexpr int FD_TILE = 32;         // KV positions per warp step
 constexpr int FD_MAX_SPLITS = 64;
 constexpr int FD_MAX_KV_HEADS = 8;
 static_assert(FD_MAX_SPLITS <= 64, "the merge gives each lane two splits");
+static_assert(KV_PAGE % FD_TILE == 0, "a decode tile must not cross a KV page");
 
 constexpr int FD_WS_HEADS = FD_MAX_SPLITS * FD_MAX_KV_HEADS * FD_G;   // partials per sequence
 __device__ float    g_fd_o[MAX_DECODE_BATCH * FD_WS_HEADS * FD_D];
@@ -358,7 +361,7 @@ __global__ void __launch_bounds__(32)
 flash_decode_kernel(half* __restrict__ O, const half* __restrict__ Q,
                     const half* __restrict__ K, const half* __restrict__ V,
                     int kv_len, int num_kv_heads, int chunk, float scale,
-                    const int* __restrict__ d_pos, size_t cache_stride) {
+                    const int* __restrict__ d_pos, const int* __restrict__ pages, int page_stride) {
     const int b = blockIdx.z;          // sequence in a batched decode
     if (d_pos) kv_len = d_pos[b] + 1;  // graph replay: position read on the device
     const int kvh = blockIdx.x, split = blockIdx.y, nsplit = gridDim.y;
@@ -368,8 +371,7 @@ flash_decode_kernel(half* __restrict__ O, const half* __restrict__ Q,
     const int qh0 = kvh * FD_G;
     Q += (size_t)b * nqh * FD_D;
     O += (size_t)b * nqh * FD_D;
-    K += b * cache_stride;
-    V += b * cache_stride;
+    if (pages) pages += b * page_stride;
     float* const ws_o  = g_fd_o + (size_t)b * FD_WS_HEADS * FD_D;
     float* const ws_ml = g_fd_ml + (size_t)b * FD_WS_HEADS * 2;
     unsigned* const count = g_fd_count + b * FD_MAX_KV_HEADS;
@@ -391,11 +393,12 @@ flash_decode_kernel(half* __restrict__ O, const half* __restrict__ Q,
     for (int base = k0; base < k1; base += FD_TILE) {
         const int j = base + lane;
         const bool valid = j < k1;
+        const int row0 = pages ? pages[base / KV_PAGE] * KV_PAGE + base % KV_PAGE : base;
 
         // ---- scores for this lane's position, all 4 heads ----
         float s[FD_G] = {};
         if (valid) {
-            const uint4* krow = reinterpret_cast<const uint4*>(Kh + (size_t)j * kv_stride);
+            const uint4* krow = reinterpret_cast<const uint4*>(Kh + (size_t)(row0 + lane) * kv_stride);
             #pragma unroll
             for (int c = 0; c < FD_D / 8; c++) {
                 uint4 kk = __ldg(krow + c);
@@ -427,7 +430,7 @@ flash_decode_kernel(half* __restrict__ O, const half* __restrict__ Q,
 
         // ---- O += P · V over the tile's positions ----
         const int n = min(FD_TILE, k1 - base);
-        const half* vrow = Vh + (size_t)base * kv_stride + lane * 2;
+        const half* vrow = Vh + (size_t)row0 * kv_stride + lane * 2;
         #pragma unroll 8
         for (int jj = 0; jj < n; jj++) {
             float2 v = __half22float2(*reinterpret_cast<const half2*>(vrow + (size_t)jj * kv_stride));
@@ -719,18 +722,40 @@ void launch_flash_decode(half* out, const half* Q, const half* K, const half* V,
     // One 32-position tile per block until the split cap; longer contexts get longer chunks
     int chunk = max(FD_TILE, cdiv(cdiv(kv_len, FD_MAX_SPLITS), FD_TILE) * FD_TILE);
     dim3 grid(num_kv_heads, cdiv(kv_len, chunk));
-    flash_decode_kernel<<<grid, 32>>>(out, Q, K, V, kv_len, num_kv_heads, chunk, scale, nullptr, 0);
+    flash_decode_kernel<<<grid, 32>>>(out, Q, K, V, kv_len, num_kv_heads, chunk, scale, nullptr, nullptr, 0);
 }
 
 void launch_flash_decode_dev(half* out, const half* Q, const half* K, const half* V,
                              const int* d_pos, int max_kv_len, int num_q_heads, int num_kv_heads,
-                             int head_dim, float scale, int nb, size_t cache_stride) {
+                             int head_dim, float scale, int nb, const int* pages, int page_stride) {
     (void)num_q_heads; (void)head_dim;
     // Chunking as for the longest context this launch can see. A split past kv_len has
     // an empty range: it publishes m = -FLT_MAX, l = 0, O = 0, which the merge weights by 0.
     int chunk = max(FD_TILE, cdiv(cdiv(max_kv_len, FD_MAX_SPLITS), FD_TILE) * FD_TILE);
     dim3 grid(num_kv_heads, cdiv(max_kv_len, chunk), nb);
-    flash_decode_kernel<<<grid, 32>>>(out, Q, K, V, max_kv_len, num_kv_heads, chunk, scale, d_pos, cache_stride);
+    flash_decode_kernel<<<grid, 32>>>(out, Q, K, V, max_kv_len, num_kv_heads, chunk, scale, d_pos, pages, page_stride);
+}
+
+// One block per row, 16-byte chunks
+__global__ void kv_page_copy_kernel(half* pool_k, half* pool_v, half* k, half* v, const int* pages,
+                                    int row0, int kv_dim, bool to_pages) {
+    const int r = row0 + blockIdx.x;
+    const size_t prow = (size_t)(pages[r / KV_PAGE] * KV_PAGE + r % KV_PAGE) * kv_dim;
+    const size_t crow = (size_t)r * kv_dim;
+    for (int i = threadIdx.x * 8; i < kv_dim; i += blockDim.x * 8) {
+        uint4* pk = reinterpret_cast<uint4*>(pool_k + prow + i);
+        uint4* pv = reinterpret_cast<uint4*>(pool_v + prow + i);
+        uint4* ck = reinterpret_cast<uint4*>(k + crow + i);
+        uint4* cv = reinterpret_cast<uint4*>(v + crow + i);
+        if (to_pages) { *pk = *ck; *pv = *cv; }
+        else          { *ck = *pk; *cv = *pv; }
+    }
+}
+
+void launch_kv_page_copy(half* pool_k, half* pool_v, half* k, half* v, const int* pages,
+                         int row0, int row1, int kv_dim, bool to_pages) {
+    if (row1 <= row0) return;
+    kv_page_copy_kernel<<<row1 - row0, 64>>>(pool_k, pool_v, k, v, pages, row0, kv_dim, to_pages);
 }
 
 void launch_flash_attention_gqa(
