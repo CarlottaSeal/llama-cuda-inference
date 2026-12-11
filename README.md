@@ -30,7 +30,11 @@ finished sequence's row and pages go to the next prompt, 1.43× the throughput o
 on a workload with mixed output lengths; see
 [Paged KV cache and continuous batching](#paged-kv-cache-and-continuous-batching). Prompts that
 start with the same tokens share their cached KV pages and prefill only the rest; see
-[Prefix caching](#prefix-caching).
+[Prefix caching](#prefix-caching). Contexts run to 32K and beyond, and the KV cache can be stored
+as INT8, FP8 or 4-bit (KIVI) with the decode attention kernels from
+[kv-cache-lab](https://github.com/CarlottaSeal/kv-cache-lab): at 8 rows × 32K, INT8 decodes 1.51×
+and KIVI4 1.89× faster than FP16, for +0.06% and +1.0% perplexity; see
+[Quantized KV cache](#quantized-kv-cache).
 
 ## Architecture
 
@@ -208,10 +212,13 @@ llama-cuda-inference/
 ├── scripts/
 │   ├── benchmark.sh                    # Prefill / decode throughput sweep
 │   ├── check_tokenizer.py              # Tokenizer vs HF tokenizers (ids and pre-tokenizer pieces)
-│   └── gen_unicode_ranges.py           # Generates include/model/unicode_ranges.h
+│   ├── gen_unicode_ranges.py           # Generates include/model/unicode_ranges.h
+│   ├── long_prompts.py                 # Long book-excerpt prompts files for batch mode
+│   └── kv_matrix.ps1                   # Decode speed per KV format × context × rows
 │
 ├── include/
 │   ├── kernels/kernels.cuh             # All kernel launch declarations
+│   ├── kernels/kv_quant.cuh            # Quantized paged KV cache (from kv-cache-lab)
 │   ├── model/
 │   │   ├── llama_config.h              # Hardcoded Llama 3.2 1B config
 │   │   ├── inference.h                 # Inference engine (buffers, KV cache)
@@ -230,7 +237,8 @@ llama-cuda-inference/
 │   │   ├── softmax.cu                  # Numerically stable softmax
 │   │   ├── rope.cu                     # Rotary Position Embedding
 │   │   ├── gemm.cu                     # GEMM variants (naive/tiled/wmma/mma.sync) + decode GEMV
-│   │   └── attention.cu                # Naive + Flash Attention with GQA
+│   │   ├── attention.cu                # Naive + Flash Attention with GQA
+│   │   └── kv_quant.cu                 # INT8/FP8/KIVI4 append + decode attention (from kv-cache-lab)
 │   ├── model/
 │   │   ├── inference.cu                # Forward pass orchestration
 │   │   ├── safetensors.cpp             # Safetensors parser (mmap / MapViewOfFile, hand-written JSON)
@@ -1158,6 +1166,87 @@ runs, and the next block prefills it again (2299 instead of 1403 tokens prefille
 `compute-sanitizer` memcheck: 0 errors on the alternating workload with 24 pages, where pages are
 evicted, graph and eager.
 
+### Quantized KV cache
+
+At long contexts and several rows, decode reads more KV cache than weights: at 8 rows × 32K the
+cache is 8 GB against 2.47 GB of weights, and a step takes 14.6 ms instead of ~4.3 at short
+contexts. The cache formats and decode attention kernels of
+[kv-cache-lab](https://github.com/CarlottaSeal/kv-cache-lab)
+are copied in unchanged (`kv_quant.cu`, lab commit `2776388`) and selected in batch mode with
+`LLAMA_KV`:
+
+```bash
+LLAMA_KV=int8  ./llama_inference ./models/Llama-3.2-1B @prompts.txt 128 8   # fp16 | int8 | fp8 | kivi4
+LLAMA_KV=kivi4 LLAMA_SCORE=512 ./llama_inference ./models/Llama-3.2-1B @prompts.txt 1   # perplexity, see below
+```
+
+- **Formats.** `int8`: symmetric, one FP32 scale per token per head for K and for V. `fp8`: E4M3,
+  scaled the same way. `kivi4`: 4-bit asymmetric with FP16 scale and min, V per token, K per
+  channel over each full 32-position page; the K of a sequence's partial last page stays FP16 in a
+  residual slot and is quantized when the page fills. `fp16` is the lab's FP16 pool, for checking
+  the integration against the engine's own cache. Pages and page tables are the engine's.
+- **Decode.** The QKV GEMV epilogue writes the new K/V rows to a scratch buffer instead of the
+  cache, the lab's append kernel quantizes them into their pages (two kernels for KIVI4: K pages
+  that just filled, then V and the residual rows), and the lab's decode attention reads the
+  quantized pages on Tensor Cores. Lengths and positions are read on the device, so the step is
+  still one CUDA Graph.
+- **Prefill** is unchanged: FP16 K/V in the staging rows and the Tensor Core prefill attention,
+  then the append kernel writes the staging rows into the pages in place of the page copy. A
+  prompt's own attention therefore runs on FP16 K/V; only decode steps read the quantized cache.
+- **KIVI4 residual slots** belong to sequences, not rows: a free slot is taken at admission and
+  the slot index is uploaded with the page table, so a sequence keeps its residual page when
+  continuous batching moves it.
+- Prefix caching is off in these modes: a prefill after a cached prefix gathers the cached rows
+  into its FP16 staging rows, which here would mean dequantizing the pages first. Not wired up.
+
+`max_seq_len` is now 131072 (`max_position_embeddings`); the Llama 3 RoPE frequency scaling was
+already in place. With `LLAMA_KV` unset nothing changes: decode at 1000 tokens is 281–283 tok/s
+with and without this change (3 interleaved runs each), and the 22 unit tests pass.
+
+**Speed.** `scripts/kv_matrix.ps1`: each row decodes 128 tokens after a prompt of 4000, 16000 or
+32000 tokens of book text (`scripts/long_prompts.py`), decode tok/s over all rows, 2 runs each:
+
+| context | rows | FP16 (engine) | INT8 | KIVI4 | KV MB FP16 / INT8 / KIVI4 |
+|---|---|---|---|---|---|
+| 4K | 1 | 259–275 | 276–284 | 247–257 | 130 / 69 / 39 |
+| 4K | 8 | 1425 | 1606–1623 (1.13×) | 1710–1714 (1.20×) | 1040 / 553 / 313 |
+| 16K | 1 | 242 | 262–264 (1.08×) | 270 (1.12×) | 505 / 268 / 150 |
+| 16K | 8 | 846 | 1146–1148 (1.36×) | 1338–1342 (1.58×) | 4040 / 2146 / 1203 |
+| 32K | 1 | 209–210 | 240–241 (1.15×) | 255–256 (1.22×) | 1005 / 534 / 299 |
+| 32K | 8 | 547–548 | 826–827 (1.51×) | 1034 (**1.89×**) | 8040 / 4271 / 2391 |
+
+The lab's FP16 pool runs at the engine's speed (549–557 tok/s at 8 × 32K) with the same 8040 MB,
+so the gain comes from the bytes, not a faster attention kernel. At 8 × 32K the step reads the
+weights plus the whole cache, 10.5 / 6.7 / 4.9 GB in 14.6 / 9.7 / 7.7 ms: 720, 700 and 630 GB/s.
+KIVI4's lower rate is its dequantization; it saves 3.4× the bytes of FP16 and gives 1.89×.
+At 4K × 1 row the cache is 39–130 MB next to 2.47 GB of weights, there is nothing to gain, and
+KIVI4's two extra kernels per layer make it slightly slower.
+
+**Accuracy.** Greedy text with the lab's FP16 pool is identical to the engine's at 16K; with
+INT8, FP8 and KIVI4 it diverges after ~15 tokens and stays coherent. Perplexity is measured by
+teacher forcing in the engine (`LLAMA_SCORE=n`): each line is prefilled up to its last n tokens,
+then the true tokens are fed through batched decode steps, which read the quantized cache, and
+each step adds logsumexp − logit[target]. 8 lines of book text, 512 tokens scored per line
+(4096 per context):
+
+| context | HF FP16 | engine FP16 | INT8 | FP8 | KIVI4 |
+|---|---|---|---|---|---|
+| 4K | 15.7072 | 15.7043 | 15.7270 (+0.14%) | 15.7576 (+0.34%) | 15.8245 (+0.77%) |
+| 16K | 13.4614 | 13.4599 | 13.4648 (+0.04%) | 13.5255 (+0.49%) | 13.5594 (+0.74%) |
+| 32K | 16.0914 | 16.0933 | 16.1026 (+0.06%) | 16.1845 (+0.57%) | 16.2472 (+0.96%) |
+
+HF FP16 (`transformers`, same tokens, kv-cache-lab `scripts/score_windows.py`) agrees with the
+engine within 0.02%, which checks the scoring, and the lab's FP16 pool gives the engine's numbers
+(15.7042, 13.4599, 16.0944). Percentages are against the engine's FP16.
+
+The same script with the cache fake-quantized in PyTorch gives worse numbers for KIVI4: 15.9094,
+13.7456 and 16.4063 (+1.3–2.1% over HF FP16). Two differences, both in the engine's favor and
+both how a real cache behaves: the fake-quant pass quantizes every K block including the one the
+query is in, while in the engine the partial last page is still FP16, so each step sees its last
+1–32 tokens unquantized (what KIVI's FP16 recent window is for); and in the fake-quant pass the
+context's own K/V come from layers that already attended over quantized K/V, while the engine
+prefills the context in FP16.
+
 ## Known Optimization Opportunities
 
 Done:
@@ -1179,6 +1268,7 @@ Done:
 - **Batched decode** (see [Batched decode](#batched-decode)): up to 8 sequences per step, each weight read once for all of them, each sequence's output identical to running it alone. 8 sequences: ~1770 tok/s, 6.3× one sequence.
 - **Paged KV cache and continuous batching** (see [Paged KV cache and continuous batching](#paged-kv-cache-and-continuous-batching)): 32-position KV pages with a page table per row; a finished sequence's row and pages go to the next prompt. 32 prompts with mixed budgets: 1005 → ~1440 tok/s against static batches, peak KV 111 pages instead of 248 reserved; same step cost, every output identical to running alone.
 - **Prefix caching** (see [Prefix caching](#prefix-caching)): full prompt pages are cached under their prefix and shared by later prompts, with reference counts and LRU eviction. 32 questions after one system prompt: 14843 → 955 prompt tokens prefilled, prefill 462 → 203 ms, 1300 → ~1480 tok/s.
+- **Quantized KV cache** (see [Quantized KV cache](#quantized-kv-cache)): INT8, FP8 and KIVI4 pages with kv-cache-lab's append and decode attention kernels, measured to 32K positions. 8 rows × 32K: 548 → 827 (INT8) and 1034 (KIVI4) tok/s, KV 8040 → 4271 and 2391 MB, perplexity +0.06% and +0.96%.
 
 Not implemented yet, in the order the measurements suggest:
 
@@ -1189,18 +1279,17 @@ Not implemented yet, in the order the measurements suggest:
 
    Removing the ramp would take a persistent kernel that streams a whole layer's weights in one launch, for at most ~4%.
 
-2. **KV Cache quantization** — INT8/FP8 K/V would halve the cache and the bytes decode attention reads. Measured, the gain here is small: at kv_len ~1900 decode attention is ~12.8 µs per layer, ~5% of a step, and runs at ~300 GB/s, so it is not limited by bytes yet; the whole cache at 2048 positions is 64 MB. It would also end the token-for-token match with HF. With batched decode, attention is ~7% of a B = 8 step (302 of 4322 µs at short contexts); it grows with context length and batch size.
+2. **Scheduling around prefill** — In continuous batching a new prompt's prefill runs alone while the other rows wait, and pages for its whole budget are taken up front. Prefix caching matches whole pages only, so up to 31 shared tokens past the last full page are prefilled again. Chunked prefill mixed into decode steps, and growing a sequence's pages as it decodes (with preemption when the pool runs out), are the next steps. Long prompts make this worse: a 32K prefill holds up every other row, and its staging rows are sized for the longest prompt.
 
-3. **Scheduling around prefill** — In continuous batching a new prompt's prefill runs alone while the other rows wait, and pages for its whole budget are taken up front. Prefix caching matches whole pages only, so up to 31 shared tokens past the last full page are prefilled again. Chunked prefill mixed into decode steps, and growing a sequence's pages as it decodes (with preemption when the pool runs out), are the next steps.
-
-4. **Speculative decoding** — A smaller draft model proposes tokens, and the full model verifies them in parallel. Reported to give 2–3× effective decode speedup.
+3. **Speculative decoding** — A smaller draft model proposes tokens, and the full model verifies them in parallel. Reported to give 2–3× effective decode speedup.
 
 ## Limitations
 
 - Greedy decoding only (`sample_top_p` is a stub that falls back to greedy).
 - Output is not batch-invariant: stream-K's split of a prefill GEMM depends on the row count, so a prompt prefilled after a cached prefix can round differently from a full prefill and, rarely, change a greedy token (`LLAMA_NO_STREAM_K=1` restores it; see [Prefix caching](#prefix-caching)).
 - Batch mode runs up to 8 rows. A prompt's KV pages for its whole budget are reserved when it is admitted, and its prefill pauses the other rows' decoding.
-- Model shape is hardcoded in `llama_config.h` for Llama 3.2 1B, with `max_seq_len` = 2048.
+- Model shape is hardcoded in `llama_config.h` for Llama 3.2 1B, with `max_seq_len` = 131072; contexts are measured to 32K.
+- `LLAMA_KV` works in batch mode only, turns prefix caching off, and only decode reads the quantized cache (prefill attention runs on FP16 staging rows).
 - Special-token strings in the prompt text (e.g. a literal `<|eot_id|>`) are tokenized as plain text; HF matches them as added tokens first.
 
 ## License
