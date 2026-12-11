@@ -676,7 +676,8 @@ __device__ __forceinline__ void gemv_store(half* __restrict__ y, int n0, int N, 
         __syncthreads();
         if (!valid) return;
         const int pos = qa.d_pos ? qa.d_pos[row] : qa.start_pos;
-        const int prow = qa.pages ? qa.pages[row * qa.page_stride + pos / KV_PAGE] * KV_PAGE + pos % KV_PAGE : pos;
+        const int prow = qa.kv_rows ? row
+                         : qa.pages ? qa.pages[row * qa.page_stride + pos / KV_PAGE] * KV_PAGE + pos % KV_PAGE : pos;
         const size_t crow = (size_t)prow * qa.kv_dim;
         if (n0 >= qa.q_dim + qa.kv_dim) {
             qa.v_cache[crow + (n0 - qa.q_dim - qa.kv_dim) + c] = __float2half(fin[r][c]);

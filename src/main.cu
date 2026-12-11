@@ -212,6 +212,10 @@ int main(int argc, char** argv) {
 //  (default: rows · max_seq positions). LLAMA_STATIC_BATCH=1 admits
 //  prompts only when every row has ended, for comparison;
 //  LLAMA_NO_PREFIX_CACHE=1 turns off sharing of cached prompt pages.
+//  LLAMA_KV=fp16|int8|fp8|kivi4 keeps the KV cache in kv-cache-lab's
+//  pools of that type and decodes with its attention (prefix caching off).
+//  LLAMA_SCORE=n scores instead of generating: each line's last n tokens
+//  are fed by decode steps and their perplexity is printed.
 // ============================================================
 static int run_batch(const std::string& model_dir, const std::string& path, int max_new_tokens,
                      int rows, int kv_pages) {
@@ -274,7 +278,32 @@ static int run_batch(const std::string& model_dir, const std::string& path, int 
     }
 
     LlamaInference engine;
+    if (const char* kv = getenv("LLAMA_KV")) {
+        const std::string f = kv;
+        if (f == "fp16") engine.set_kv_format(KvType::FP16);
+        else if (f == "int8") engine.set_kv_format(KvType::INT8);
+        else if (f == "fp8") engine.set_kv_format(KvType::FP8);
+        else if (f == "kivi4") engine.set_kv_format(KvType::KIVI4);
+        else { fprintf(stderr, "LLAMA_KV must be fp16, int8, fp8 or kivi4\n"); return 1; }
+    }
     if (!engine.init(longest + max_new_tokens, rows, kv_pages)) return 1;
+    if (const char* sc = getenv("LLAMA_SCORE")) {
+        const int n_score = atoi(sc);
+        auto t0 = std::chrono::high_resolution_clock::now();
+        std::vector<double> nll = engine.score_batch(weights, toks, n_score);
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+        double sum = 0;
+        for (int i = 0; i < n; i++) {
+            printf("score [%d]: %d context + %d scored tokens, ppl %.4f\n", i, (int)toks[i].size() - n_score, n_score,
+                   exp(nll[i] / n_score));
+            sum += nll[i];
+        }
+        printf("Score:    nll %.6f per token, ppl %.4f over %d tokens (%.0f ms)\n", sum / (n * n_score),
+               exp(sum / (n * n_score)), n * n_score, ms);
+        engine.cleanup();
+        loader.free_weights(weights);
+        return 0;
+    }
     // LLAMA_NO_STREAM_K=1: prefill GEMMs without stream-K, whose split depends on the row count
     const char* no_sk = getenv("LLAMA_NO_STREAM_K");
     if (no_sk && no_sk[0] == '1') set_gemm_mma_stream_k(false);
@@ -306,10 +335,11 @@ static int run_batch(const std::string& model_dir, const std::string& path, int 
     }
     printf("=== Performance (%d prompts, %d rows, %s batching) ===\n", n, rows, refill ? "continuous" : "static");
     printf("Prefill:  %.1f ms for %d prompts, %d tokens prefilled, %d from cached pages%s\n", st.prefill_ms, n,
-           st.prefill_tokens, st.cached_tokens, prefix_cache ? "" : " (prefix cache off)");
+           st.prefill_tokens, st.cached_tokens, prefix_cache && !engine.kv_quant() ? "" : " (prefix cache off)");
     printf("Decode:   %d steps in %.1f ms = %.1f steps/s, %.2f rows per step\n", st.steps, decode_ms,
            st.steps / (decode_ms / 1000.0), st.steps ? (double)st.row_steps / st.steps : 0.0);
-    printf("KV pool:  peak %d of %d pages (%d positions each)\n", st.peak_pages, engine.kv_pages(), KV_PAGE);
+    printf("KV pool:  peak %d of %d pages (%d positions each), %.1f MB\n", st.peak_pages, engine.kv_pages(), KV_PAGE,
+           engine.kv_cache_mb());
     printf("Total:    %d tokens in %.1f ms = %.1f tok/s\n", total, total_ms, total / (total_ms / 1000.0));
 
     engine.cleanup();

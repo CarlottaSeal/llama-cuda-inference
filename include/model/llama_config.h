@@ -18,7 +18,7 @@ struct LlamaConfig {
     static constexpr int head_dim      = 64;     // hidden_size / num_q_heads
     static constexpr int intermediate_size = 8192; // FFN intermediate
     static constexpr int vocab_size    = 128256;
-    static constexpr int max_seq_len   = 2048;   // conservative default
+    static constexpr int max_seq_len   = 131072; // max_position_embeddings
 
     // RoPE
     static constexpr float rope_theta  = 500000.0f;

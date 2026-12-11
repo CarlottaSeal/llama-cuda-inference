@@ -2,6 +2,7 @@
 
 #include "model/llama_config.h"
 #include "kernels/kernels.cuh"
+#include "kernels/kv_quant.cuh"
 #include <functional>
 #include <vector>
 
@@ -28,6 +29,12 @@
 //    generate_batch gives each sequence its own pages, listed in its row of
 //    the page table d_pages; prefill writes K/V to kv_stage_k/v (contiguous,
 //    as the prefill kernels expect) and copies them into the pages per layer.
+//
+//  Quantized KV cache (set_kv_format, batch mode only): the pools are kv-cache-lab's
+//    (kv_quant.cuh: [pages, kv_heads, 32, head_dim], FP16 / INT8 / FP8 / KIVI4) and so
+//    is decode attention. A decode step's QKV GEMV writes the new K/V to kv_new rows,
+//    append_kv quantizes them into the pages; a prefill appends its staging rows. Prefix
+//    caching is off (a prefill would have to read the quantized pages back).
 // ============================================================
 
 struct InferenceBuffers {
@@ -48,6 +55,15 @@ struct InferenceBuffers {
     half* kv_stage_k;   // [max_seq, kv_dim] one layer's K/V during a paged prefill
     half* kv_stage_v;
     int* d_pages;       // [max_batch, page_stride] page table of the batched rows
+
+    // Quantized KV cache (kv_quant_ only)
+    PagedKV kvq[LlamaConfig::num_layers];
+    half* kv_new_k;     // [max_batch, kv_dim] a decode step's new K/V, before append_kv
+    half* kv_new_v;
+    int* d_iota;        // [max_seq] 0, 1, 2, ...: decode rows' sequence ids, prefill positions
+    int* d_zero;        // [max_seq] zeros: a prefill's sequence id (its own page list)
+    int* d_lens;        // [max_batch] kv length of each row in the current step
+    int* d_slot;        // [max_batch] KIVI4 residual slot of each row
 
     // Token IDs on GPU
     int* token_ids;     // [max_seq]
@@ -89,6 +105,12 @@ public:
 
     // Pages in the KV pool
     int kv_pages() const { return kv_pages_; }
+
+    // Before init: keep the KV cache as kv-cache-lab's paged pools of this type and use its
+    // decode attention (generate_batch only). Without it the cache is the engine's own FP16.
+    void set_kv_format(KvType t) { kv_quant_ = true; kv_type_ = t; }
+    bool kv_quant() const { return kv_quant_; }
+    double kv_cache_mb() const { return kv_cache_bytes_ / (1024.0 * 1024.0); }
 
     // Use flash attention instead of naive
     void set_use_flash(bool use_flash) { use_flash_ = use_flash; }
@@ -137,6 +159,13 @@ public:
                               bool prefix_cache = true);
     bool prepare_batch_graph(const LlamaWeights& weights, int nb) { return use_graph_ && batch_graph_ready(weights, nb); }
 
+    // Teacher-forced scoring: each of the (<= max_batch) sequences is prefilled up to its
+    // last n_score tokens, which are then fed one per batched decode step, as decode would
+    // see them. Returns the summed negative log-likelihood of those n_score tokens per
+    // sequence (natural log, from the FP16 logits).
+    std::vector<double> score_batch(const LlamaWeights& weights, const std::vector<std::vector<int>>& seqs,
+                                    int n_score);
+
 private:
     InferenceBuffers buf_{};
     int max_seq_ = 0;
@@ -144,6 +173,9 @@ private:
     int kv_pages_ = 0;
     int page_stride_ = 0;          // page table entries per row: pages of a max_seq sequence
     int kv_len_ = 0;
+    bool kv_quant_ = false;
+    KvType kv_type_ = KvType::FP16;
+    size_t kv_cache_bytes_ = 0;
     bool use_flash_ = true;
     bool use_wmma_ = true;
     bool use_graph_ = true;

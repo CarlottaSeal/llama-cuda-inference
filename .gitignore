@@ -11,3 +11,4 @@ compile_commands.json
 *.ncu-rep
 *.sqlite
 *.qdstrm
+data/

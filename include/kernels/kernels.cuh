@@ -85,6 +85,8 @@ struct QkvRopeArgs {
     RopeScaling scaling;
     const int* pages = nullptr;   // [nb, page_stride] page table (paged pools), or contiguous
     int page_stride = 0;
+    bool kv_rows = false;         // K/V of row b go to row b of k_cache/v_cache instead (scratch
+                                  // rows for the quantized cache's append)
 };
 bool gemv_qkv_rope_supported(int q_dim, int kv_dim, int head_dim);
 void launch_gemv_qkv_rope(const half* x, const half* W_qkv, int K, const QkvRopeArgs& a,

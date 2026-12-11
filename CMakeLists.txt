@@ -50,6 +50,8 @@ set(KERNEL_SOURCES
     src/kernels/gemm.cu
     # M5: Attention
     src/kernels/attention.cu
+    # Quantized KV cache (kv-cache-lab)
+    src/kernels/kv_quant.cu
 )
 
 add_library(llama_kernels STATIC ${KERNEL_SOURCES})
