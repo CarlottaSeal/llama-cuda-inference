@@ -933,14 +933,13 @@ LlamaInference::LookupStats LlamaInference::decode_lookup(const LlamaWeights& we
 }
 
 // One step of chunked prefill. Rows [0, nb) are decoding sequences (row b of the page
-// table, position d_pos[b]); rows [nb, rows) are the next positions of one prompt, whose
-// page table row is pf_pages and whose cache ends at kv_end after this chunk. d_mix_tok /
+// table, position d_pos[b]); after them come the pieces, each the next positions of one
+// prompt, with its own page table row and the end of its cache after this piece. d_mix_tok /
 // d_mix_pos / d_mix_prow hold every row's token, position and pool row. All rows go
 // through the prefill GEMMs together, so each weight is read once for the step. Logits
-// for the decode rows, and for the chunk's last row when it ends the prompt (last);
-// their argmax goes to d_mix_out.
-void LlamaInference::mixed_step(const LlamaWeights& weights, int nb, int rows, const int* pf_pages,
-                                int kv_end, bool last) {
+// for the decode rows, and for the last row of each piece that ends its prompt; their
+// argmax goes to d_mix_out in that order.
+void LlamaInference::mixed_step(const LlamaWeights& weights, int nb, int rows, const std::vector<MixPiece>& pieces) {
     using C = LlamaConfig;
     const RopeScaling rs{C::rope_factor, C::rope_low_freq_factor, C::rope_high_freq_factor, C::rope_original_max_pos};
     const float scale = 1.0f / sqrtf((float)C::head_dim);
@@ -958,9 +957,10 @@ void LlamaInference::mixed_step(const LlamaWeights& weights, int nb, int rows, c
             launch_flash_decode_dev(buf_.attn_out, buf_.q, buf_.kv_cache_k[l], buf_.kv_cache_v[l], buf_.d_pos,
                                     max_seq_, C::num_q_heads, C::num_kv_heads, C::head_dim, scale, nb,
                                     buf_.d_pages, page_stride_);
-        launch_flash_prefill(buf_.attn_out + (size_t)nb * C::q_dim, buf_.q + (size_t)nb * C::q_dim,
-                             buf_.kv_cache_k[l], buf_.kv_cache_v[l], rows - nb, kv_end,
-                             C::num_q_heads, C::num_kv_heads, C::head_dim, scale, pf_pages);
+        for (const MixPiece& pc : pieces)
+            launch_flash_prefill(buf_.attn_out + (size_t)pc.row * C::q_dim, buf_.q + (size_t)pc.row * C::q_dim,
+                                 buf_.kv_cache_k[l], buf_.kv_cache_v[l], pc.rows, pc.kv_end,
+                                 C::num_q_heads, C::num_kv_heads, C::head_dim, scale, pc.pages);
 
         if (mma(buf_.hidden, buf_.attn_out, layer.o_proj, C::hidden_size, C::q_dim)) {
             launch_gemm_mma_residual(buf_.hidden, buf_.attn_out, layer.o_proj, rows, C::hidden_size, C::q_dim);
@@ -984,12 +984,18 @@ void LlamaInference::mixed_step(const LlamaWeights& weights, int nb, int rows, c
             launch_residual_add(buf_.hidden, buf_.hidden, buf_.ffn_out, rows * C::hidden_size);
         }
     }
-    // The rows that get logits must be contiguous: the chunk's last row moves up to row nb
-    const int nl = nb + (last ? 1 : 0);
-    if (last && rows - 1 != nb)
-        CUDA_CHECK(cudaMemcpyAsync(buf_.hidden + (size_t)nb * C::hidden_size,
-                                   buf_.hidden + (size_t)(rows - 1) * C::hidden_size,
-                                   C::hidden_size * sizeof(half), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+    // The rows that get logits must be contiguous: each finishing piece's last row moves up
+    // to the next row after the decode rows (never past a later piece's last row)
+    int nl = nb;
+    for (const MixPiece& pc : pieces) {
+        if (!pc.last) continue;
+        const int src = pc.row + pc.rows - 1;
+        if (src != nl)
+            CUDA_CHECK(cudaMemcpyAsync(buf_.hidden + (size_t)nl * C::hidden_size,
+                                       buf_.hidden + (size_t)src * C::hidden_size,
+                                       C::hidden_size * sizeof(half), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+        nl++;
+    }
     if (nl == 0) return;
     launch_gemv(buf_.logits_half, buf_.hidden, weights.lm_head, C::vocab_size, C::hidden_size,
                 weights.final_norm, C::rms_norm_eps, nl);
@@ -1075,17 +1081,24 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
         }
     };
 
-    // Chunked prefill: one prompt at a time is prefilled in pieces, each piece in a step
-    // together with the decoding rows (mixed_step); it joins them when its prompt is done
+    // Chunked prefill: prompts are prefilled in pieces, each step carrying the decoding rows
+    // and pieces of as many prompts as fit in the step's rows (mixed_step); a prompt joins the
+    // decoding rows when it is done
     const bool chunked = chunk_ > 0 && refill && !kv_quant_;
     const int budget_rows = std::min(chunk_, max_seq_);
     if (chunked && budget_rows <= max_rows) {
         fprintf(stderr, "generate_batch: the chunk budget (%d) must exceed the rows (%d)\n", chunk_, max_rows);
         exit(1);
     }
-    Row pf{};
-    bool pf_on = false;
-    int pf_done = 0;
+    // Prompts in prefill, oldest first, each with the positions already in its cache. A
+    // prompt starts while a row is free and the ones before it leave tokens in the budget.
+    struct Prefill { Row r; int done; };
+    std::vector<Prefill> pfs;
+    auto pf_left = [&]() {
+        int t = 0;
+        for (const Prefill& f : pfs) t += (int)f.r.toks.size() - f.done;
+        return t;
+    };
     // Lazy pages: a row holds pages up to a little past its position, and a sequence waits
     // until its prompt's pages fit with one page to spare per running row. When a row
     // needs a page and none is left, the newest sequence is preempted: its pages go back
@@ -1096,7 +1109,8 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
     struct Waiting { int seq; std::vector<int> toks; int left; };
     std::deque<Waiting> waiting;
     auto start_prefill = [&]() {
-        while (!pf_on && (int)rows.size() < max_rows && (!waiting.empty() || next < n)) {
+        while ((int)(rows.size() + pfs.size()) < max_rows && pf_left() < budget_rows - (int)rows.size() &&
+               (!waiting.empty() || next < n)) {
             Waiting w;
             if (!waiting.empty()) {
                 w = std::move(waiting.front());
@@ -1112,9 +1126,9 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
             const int len = (int)w.toks.size();
             std::vector<int> shared = pool.match(w.toks, len - 1);
             const int need = cdiv(lazy ? len : len + w.left, KV_PAGE) - (int)shared.size();
-            if (pool.available() < need + (lazy ? (int)rows.size() : 0)) {
+            if (pool.available() < need + (lazy ? (int)(rows.size() + pfs.size()) : 0)) {
                 pool.release(shared);
-                if (rows.empty()) {
+                if (rows.empty() && pfs.empty()) {
                     fprintf(stderr, "generate_batch: prompt %d needs %d KV pages, the pool has %d\n", w.seq, need, kv_pages_);
                     exit(1);
                 }
@@ -1124,22 +1138,22 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
             const bool again = !waiting.empty();
             if (again) waiting.pop_front();
             else       next++;
-            pf = Row{w.seq, len, 0, w.left, std::move(shared)};
-            pf.toks = std::move(w.toks);
-            pf_done = (int)pf.pages.size() * KV_PAGE;
-            for (int i = 0; i < need; i++) pf.pages.push_back(pool.alloc());
+            Prefill f{Row{w.seq, len, 0, w.left, std::move(shared)}, 0};
+            f.r.toks = std::move(w.toks);
+            f.done = (int)f.r.pages.size() * KV_PAGE;
+            for (int i = 0; i < need; i++) f.r.pages.push_back(pool.alloc());
             st.peak_pages = std::max(st.peak_pages, pool.held());
-            st.cached_tokens += pf_done;
-            st.prefill_tokens += len - pf_done;
-            if (again) st.recompute_tokens += len - pf_done;
-            pf_on = true;
+            st.cached_tokens += f.done;
+            st.prefill_tokens += len - f.done;
+            if (again) st.recompute_tokens += len - f.done;
+            pfs.push_back(std::move(f));
         }
     };
     auto preempt_newest = [&]() {
         Row r;
         int done;
-        if (pf_on) r = std::move(pf), done = pf_done, pf_on = false;
-        else       r = std::move(rows.back()), done = r.pos, rows.pop_back();
+        if (!pfs.empty()) r = std::move(pfs.back().r), done = pfs.back().done, pfs.pop_back();
+        else              r = std::move(rows.back()), done = r.pos, rows.pop_back();
         pool.publish(r.toks, r.pages, done / KV_PAGE);
         pool.release(r.pages);
         waiting.push_front({r.seq, std::move(r.toks), r.left});
@@ -1151,12 +1165,12 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
         for (size_t b = 0; b < rows.size(); b++) {
             while ((int)rows[b].pages.size() * KV_PAGE <= rows[b].pos) {
                 if (pool.available() > 0) { rows[b].pages.push_back(pool.alloc()); continue; }
-                if (rows.size() == 1 && !pf_on) {
+                if (rows.size() == 1 && pfs.empty()) {
                     fprintf(stderr, "generate_batch: sequence %d needs more KV pages than the pool has (%d)\n",
                             rows[b].seq, kv_pages_);
                     exit(1);
                 }
-                const bool self = !pf_on && b + 1 == rows.size();
+                const bool self = pfs.empty() && b + 1 == rows.size();
                 preempt_newest();
                 if (self) break;
             }
@@ -1173,36 +1187,47 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
         if (chunked) start_prefill();
         else         admit();
         if (lazy) grow();
-        if (rows.empty() && !pf_on) {
+        if (rows.empty() && pfs.empty()) {
             if (waiting.empty()) break;
             continue;
         }
         const int nb = (int)rows.size();
 
-        if (pf_on) {
+        if (!pfs.empty()) {
             auto t0 = std::chrono::high_resolution_clock::now();
-            const std::vector<int>& p = pf.toks;
-            const int len = (int)p.size(), take = std::min(budget_rows - nb, len - pf_done), T = nb + take;
-            const bool last = pf_done + take == len;
+            // Pieces in prompt order until the budget is spent; page table rows nb, nb + 1, ...
+            std::vector<MixPiece> pieces;
+            std::vector<int> fin;   // pfs index of each piece that ends its prompt, in order
+            int T = nb;
+            for (size_t i = 0; i < pfs.size() && T < budget_rows; i++) {
+                const int len = (int)pfs[i].r.toks.size(), take = std::min(budget_rows - T, len - pfs[i].done);
+                pieces.push_back({T, take, pfs[i].done + take,
+                                  buf_.d_pages + (size_t)(nb + i) * page_stride_, pfs[i].done + take == len});
+                if (pieces.back().last) fin.push_back((int)i);
+                T += take;
+            }
             h_tok.assign(T, 0); h_pos.assign(T, 0); h_prow.assign(T, 0);
-            h_pages.assign((size_t)(nb + 1) * page_stride_, 0);
-            for (int b = 0; b <= nb; b++) {
-                const Row& r = b < nb ? rows[b] : pf;
-                std::copy(r.pages.begin(), r.pages.end(), h_pages.begin() + (size_t)b * page_stride_);
+            h_pages.assign((size_t)(nb + pieces.size()) * page_stride_, 0);
+            for (size_t b = 0; b < nb + pieces.size(); b++) {
+                const Row& r = (int)b < nb ? rows[b] : pfs[b - nb].r;
+                std::copy(r.pages.begin(), r.pages.end(), h_pages.begin() + b * page_stride_);
             }
             for (int b = 0; b < nb; b++)
                 h_tok[b] = rows[b].tok, h_pos[b] = rows[b].pos, h_prow[b] = pool_row(rows[b], rows[b].pos);
-            for (int j = 0; j < take; j++) {
-                const int pos = pf_done + j;
-                h_tok[nb + j] = p[pos], h_pos[nb + j] = pos, h_prow[nb + j] = pool_row(pf, pos);
+            for (size_t i = 0; i < pieces.size(); i++) {
+                const Row& r = pfs[i].r;
+                for (int j = 0; j < pieces[i].rows; j++) {
+                    const int pos = pfs[i].done + j, row = pieces[i].row + j;
+                    h_tok[row] = r.toks[pos], h_pos[row] = pos, h_prow[row] = pool_row(r, pos);
+                }
             }
             CUDA_CHECK(cudaMemcpy(buf_.d_pages, h_pages.data(), h_pages.size() * sizeof(int), cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(buf_.d_mix_tok, h_tok.data(), T * sizeof(int), cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(buf_.d_mix_pos, h_pos.data(), T * sizeof(int), cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(buf_.d_mix_prow, h_prow.data(), T * sizeof(int), cudaMemcpyHostToDevice));
             if (nb) CUDA_CHECK(cudaMemcpy(buf_.d_pos, h_pos.data(), nb * sizeof(int), cudaMemcpyHostToDevice));
-            mixed_step(weights, nb, T, buf_.d_pages + (size_t)nb * page_stride_, pf_done + take, last);
-            const int nl = nb + (last ? 1 : 0);
+            mixed_step(weights, nb, T, pieces);
+            const int nl = nb + (int)fin.size();
             h_out.assign(nl, 0);
             if (nl) CUDA_CHECK(cudaMemcpyAsync(h_out.data(), buf_.d_mix_out, nl * sizeof(int), cudaMemcpyDeviceToHost,
                                                cudaStreamPerThread));
@@ -1219,17 +1244,19 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
                 r.left--;
                 if (!on_token(r.seq, r.tok)) r.left = 0;
             }
-            pf_done += take;
-            if (last) {
-                pf.tok = h_out[nb];
-                pool.publish(p, pf.pages, len / KV_PAGE);
-                pf.toks.push_back(pf.tok);
-                pf.left--;
-                if (!on_token(pf.seq, pf.tok)) pf.left = 0;
-                if (pf.left == 0) pool.release(pf.pages);
-                else              rows.push_back(std::move(pf));
-                pf_on = false;
+            for (size_t i = 0; i < pieces.size(); i++) pfs[i].done += pieces[i].rows;
+            for (size_t f = 0; f < fin.size(); f++) {
+                Row& r = pfs[fin[f]].r;
+                const int len = (int)r.toks.size();
+                r.tok = h_out[nb + f];
+                pool.publish(r.toks, r.pages, len / KV_PAGE);
+                r.toks.push_back(r.tok);
+                r.left--;
+                if (!on_token(r.seq, r.tok)) r.left = 0;
+                if (r.left == 0) pool.release(r.pages);
+                else             rows.push_back(std::move(r));
             }
+            for (size_t f = fin.size(); f-- > 0;) pfs.erase(pfs.begin() + fin[f]);
             std::vector<Row> keep;
             for (Row& r : rows) {
                 if (r.left == 0) pool.release(r.pages);

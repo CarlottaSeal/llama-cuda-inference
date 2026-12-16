@@ -241,7 +241,13 @@ private:
                       int nb = 1, const int* pages = nullptr);
     bool batch_supported() const;
     void batch_step(const LlamaWeights& weights, int nb);
-    void mixed_step(const LlamaWeights& weights, int nb, int rows, const int* pf_pages, int kv_end, bool last);
+    struct MixPiece {
+        int row, rows;       // the piece's first row in the step, and its row count
+        int kv_end;          // its prompt's cache length after this piece
+        const int* pages;    // its prompt's page table row (device)
+        bool last;           // the piece ends its prompt: its last row gets logits
+    };
+    void mixed_step(const LlamaWeights& weights, int nb, int rows, const std::vector<MixPiece>& pieces);
 
     // Graph-mode decode helpers (non-template parts of decode_greedy)
     bool graph_decode_ready(const LlamaWeights& weights);
