@@ -171,6 +171,22 @@ public:
         int preemptions = 0;    // lazy pages: sequences sent back to the queue
         int recompute_tokens = 0; // lazy pages: tokens prefilled again after preemption
     };
+    // Greedy decode with prompt-lookup drafts (needs init max_batch > k). context holds the
+    // prompt and the first token, which sits at position context.size() - 1. Each step looks
+    // for the latest earlier occurrence of the context's last n tokens (n = ngram down to 1),
+    // takes up to k tokens that followed it as drafts, and checks them in one batched decode
+    // step: row b consumes token b at position pos + b, so draft b is right if row b - 1
+    // predicted it. The rows see each other's K/V (all are written before attention), and a
+    // batched step is batch-invariant, so the tokens are the ones plain greedy decode gives.
+    // on_token gets up to max_new tokens after the first; returning false stops.
+    struct LookupStats {
+        int steps = 0;      // verify steps run
+        int drafted = 0;    // draft tokens checked
+        int accepted = 0;   // draft tokens that were right
+    };
+    LookupStats decode_lookup(const LlamaWeights& weights, std::vector<int> context, int max_new, int k, int ngram,
+                              const std::function<bool(int)>& on_token);
+
     BatchStats generate_batch(const LlamaWeights& weights, const std::vector<std::vector<int>>& prompts,
                               const std::vector<int>& max_new, int max_rows,
                               const std::function<bool(int, int)>& on_token, bool refill = true,

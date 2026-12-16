@@ -123,7 +123,12 @@ int main(int argc, char** argv) {
     // ---- Step 4: Initialize inference engine ----
     printf("--- Initializing inference ---\n");
     LlamaInference engine;
-    engine.init(total_len);
+    // LLAMA_LOOKUP=k: prompt-lookup decoding with up to k drafts per step (LLAMA_LOOKUP_NGRAM=n, default 3)
+    const char* lk = getenv("LLAMA_LOOKUP");
+    const int lookup = lk ? std::max(0, std::min(atoi(lk), MAX_DECODE_BATCH - 1)) : 0;
+    const char* lng = getenv("LLAMA_LOOKUP_NGRAM");
+    const int ngram = lng ? std::max(1, atoi(lng)) : 3;
+    engine.init(total_len, lookup + 1, cdiv(total_len, KV_PAGE));
     engine.set_use_flash(true);
     engine.set_use_wmma(true);
     // LLAMA_NO_GRAPH=1 launches every decode kernel individually (for A/B runs and profiling)
@@ -138,6 +143,11 @@ int main(int argc, char** argv) {
         double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
         if (graph) printf("Decode graph captured: %.1f ms\n", ms);
         else       printf("Decode graph: off\n");
+        if (lookup) {
+            bool ok = true;
+            for (int nb = 1; nb <= lookup + 1; nb++) ok &= engine.prepare_batch_graph(weights, nb);
+            printf("Lookup decode: up to %d drafts, %d-gram, graphs %s\n", lookup, ngram, ok ? "captured" : "off");
+        }
     }
     printf("\n");
 
@@ -175,8 +185,16 @@ int main(int argc, char** argv) {
 
     // The first token comes from the prefill logits; each decode forward then
     // produces the next one (max_new_tokens forwards in total, as before)
-    if (max_new_tokens > 0 && emit(engine.sample_greedy(1)))
-        engine.decode_greedy(weights, generated.back(), prompt_len, max_new_tokens, emit);
+    LlamaInference::LookupStats ls;
+    if (max_new_tokens > 0 && emit(engine.sample_greedy(1))) {
+        if (lookup) {
+            std::vector<int> ctx = prompt_tokens;
+            ctx.push_back(generated.back());
+            ls = engine.decode_lookup(weights, ctx, max_new_tokens - 1, lookup, ngram, emit);
+        } else {
+            engine.decode_greedy(weights, generated.back(), prompt_len, max_new_tokens, emit);
+        }
+    }
     CUDA_CHECK(cudaDeviceSynchronize());
 
     auto t_decode_end = std::chrono::high_resolution_clock::now();
@@ -192,6 +210,10 @@ int main(int argc, char** argv) {
         printf("Decode:   %d tokens in %.1f ms = %.1f tok/s\n",
                gen_tokens, decode_ms, gen_tokens / (decode_ms / 1000.0));
         printf("Time to first token: %.1f ms\n", prefill_ms);
+        if (ls.steps)
+            printf("Lookup:   %d steps, %d drafted, %d accepted (%.0f%%), %.2f tokens per step\n", ls.steps,
+                   ls.drafted, ls.accepted, ls.drafted ? 100.0 * ls.accepted / ls.drafted : 0.0,
+                   (double)(ls.steps + ls.accepted) / ls.steps);
     }
     printf("Total:    %.1f ms\n", prefill_ms + decode_ms);
 

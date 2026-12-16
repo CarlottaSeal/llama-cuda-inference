@@ -872,6 +872,66 @@ const int* LlamaInference::batch_wait(int k) {
     return h_batch_ + (k & 1) * MAX_DECODE_BATCH;
 }
 
+LlamaInference::LookupStats LlamaInference::decode_lookup(const LlamaWeights& weights, std::vector<int> context,
+                                                          int max_new, int k, int ngram,
+                                                          const std::function<bool(int)>& on_token) {
+    if (k < 1 || k + 1 > max_batch_ || !batch_supported()) {
+        fprintf(stderr, "decode_lookup: k must be 1..%d (init max_batch - 1) on the fused decode path\n", max_batch_ - 1);
+        exit(1);
+    }
+    if (!h_batch_) CUDA_CHECK(cudaMallocHost(&h_batch_, 2 * MAX_DECODE_BATCH * sizeof(int)));
+    for (auto& e : events_)
+        if (!e) { cudaEvent_t ev; CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming)); e = ev; }
+    // Every row reads the sequence's contiguous cache: the first page_stride_ pages in order
+    std::vector<int> h_pages((size_t)(k + 1) * page_stride_);
+    for (size_t i = 0; i < h_pages.size(); i++) h_pages[i] = (int)(i % page_stride_);
+    CUDA_CHECK(cudaMemcpy(buf_.d_pages, h_pages.data(), h_pages.size() * sizeof(int), cudaMemcpyHostToDevice));
+
+    LookupStats st;
+    std::vector<int> tok(k + 1), pos(k + 1);
+    int p = (int)context.size() - 1, left = max_new;
+    // Draft cap: a step costs more with more rows (8 rows ~1.26x one, 2 rows the same), so after
+    // a miss the cap drops to what was accepted plus one, and goes back to k after a full accept
+    int cap = k;
+    while (left > 0 && p + 1 < max_seq_) {
+        // Drafts: what followed the latest earlier occurrence of the last n tokens
+        const int len = (int)context.size();
+        const int dmax = std::min({cap, left - 1, max_seq_ - 2 - p});
+        int d = 0;
+        for (int n = std::min(ngram, len - 1); n >= 1 && d == 0 && dmax > 0; n--) {
+            const int* tail = context.data() + len - n;
+            for (int j = len - n - 1; j >= 0; j--) {
+                if (!std::equal(tail, tail + n, context.data() + j)) continue;
+                d = std::min(dmax, len - (j + n));
+                std::copy(context.begin() + j + n, context.begin() + j + n + d, tok.begin() + 1);
+                break;
+            }
+        }
+        tok[0] = context.back();
+        for (int b = 0; b <= d; b++) pos[b] = p + b;
+        CUDA_CHECK(cudaMemcpy(buf_.d_tok, tok.data(), (d + 1) * sizeof(int), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(buf_.d_pos, pos.data(), (d + 1) * sizeof(int), cudaMemcpyHostToDevice));
+        batch_launch(weights, 0, d + 1);
+        const int* pred = batch_wait(0);
+        int a = 0;
+        while (a < d && pred[a] == tok[a + 1]) a++;
+        st.steps++;
+        st.drafted += d;
+        st.accepted += a;
+        if (d > 0) cap = a == d ? k : a + 1;
+        // Row a's prediction follows the accepted drafts; the K/V of the rows after it are
+        // overwritten by the next step
+        for (int b = 0; b <= a; b++) {
+            context.push_back(pred[b]);
+            left--;
+            if (!on_token(pred[b])) return st;
+        }
+        p += a + 1;
+    }
+    kv_len_ = p;
+    return st;
+}
+
 // One step of chunked prefill. Rows [0, nb) are decoding sequences (row b of the page
 // table, position d_pos[b]); rows [nb, rows) are the next positions of one prompt, whose
 // page table row is pf_pages and whose cache ends at kv_end after this chunk. d_mix_tok /
