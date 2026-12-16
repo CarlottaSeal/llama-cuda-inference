@@ -1946,7 +1946,7 @@ bool test_flash_prefill() {
 // original (plus FP16 rounding); KIVI4 K past the last full page is read from the residual and
 // must be exact.
 bool test_dequant_kv() {
-    printf("Testing dequant_kv... ");
+    printf("Testing dequant_kv and prefill attention over quantized pages... ");
     const int H = 8, D = 64, N = 100, np = (N + PAGE - 1) / PAGE, pool_pages = 2 * np + 1;
     std::vector<float> kf(N * H * D), vf(N * H * D);
     srand(7);
@@ -2036,6 +2036,35 @@ bool test_dequant_kv() {
                     worst = fmaxf(worst, fmaxf(ek, ev));
                 }
         printf("%s %.3f ", kv_name(t), worst);
+
+        // Prefill attention reading the pages directly must equal dequant + FP16 staging rows,
+        // bit for bit: positions [0, done) from the pool, [done, N) from FP16 rows
+        for (int done : {70, 33}) {
+            const int S = N - done, QH = 4 * H;
+            std::vector<half> qh(S * QH * D);
+            for (auto& x : qh) x = __float2half((rand() / (float)RAND_MAX - 0.5f) * 2.0f);
+            half *d_q, *d_sk, *d_sv, *d_o1, *d_o2;
+            CUDA_CHECK(cudaMalloc(&d_q, qh.size() * sizeof(half)));
+            CUDA_CHECK(cudaMalloc(&d_sk, N * H * D * sizeof(half)));
+            CUDA_CHECK(cudaMalloc(&d_sv, N * H * D * sizeof(half)));
+            CUDA_CHECK(cudaMalloc(&d_o1, qh.size() * sizeof(half)));
+            CUDA_CHECK(cudaMalloc(&d_o2, qh.size() * sizeof(half)));
+            CUDA_CHECK(cudaMemcpy(d_q, qh.data(), qh.size() * sizeof(half), cudaMemcpyHostToDevice));
+            dequant_kv(d_sk, d_sv, kv, 0, done, N);
+            CUDA_CHECK(cudaMemcpy(d_sk + done * H * D, d_k + done * H * D, S * H * D * sizeof(half), cudaMemcpyDeviceToDevice));
+            CUDA_CHECK(cudaMemcpy(d_sv + done * H * D, d_v + done * H * D, S * H * D * sizeof(half), cudaMemcpyDeviceToDevice));
+            const float sc = 0.125f;
+            launch_flash_prefill(d_o1, d_q, d_sk, d_sv, S, N, QH, H, D, sc);
+            launch_flash_prefill_quant(d_o2, d_q, kv, 0, done, N, d_k + done * H * D, d_v + done * H * D, H * D, S, N, QH, sc);
+            std::vector<half> o1(qh.size()), o2(qh.size());
+            CUDA_CHECK(cudaMemcpy(o1.data(), d_o1, o1.size() * sizeof(half), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(o2.data(), d_o2, o2.size() * sizeof(half), cudaMemcpyDeviceToHost));
+            cudaFree(d_q); cudaFree(d_sk); cudaFree(d_sv); cudaFree(d_o1); cudaFree(d_o2);
+            if (memcmp(o1.data(), o2.data(), o1.size() * sizeof(half)) != 0) {
+                fprintf(stderr, "  %s: prefill over the pages differs from dequant + staging (done %d)\n", kv_name(t), done);
+                return false;
+            }
+        }
         cudaFree(kv.k); cudaFree(kv.v); cudaFree(kv.k_scale); cudaFree(kv.v_scale); cudaFree(kv.k_res);
     }
     cudaFree(d_k); cudaFree(d_v); cudaFree(d_ok); cudaFree(d_ov);

@@ -358,6 +358,9 @@ static int run_batch(const std::string& model_dir, const std::string& path, int 
     // LLAMA_LAZY_PAGES=1 (with LLAMA_CHUNK): KV pages on demand, preempting when the pool runs dry
     const char* lazy = getenv("LLAMA_LAZY_PAGES");
     engine.set_lazy_pages(lazy && lazy[0] == '1');
+    // LLAMA_DIRECT_PREFILL=1 (with LLAMA_KV): prefill attention reads the quantized pages itself
+    const char* dp = getenv("LLAMA_DIRECT_PREFILL");
+    engine.set_direct_prefill(dp && dp[0] == '1');
 
     std::vector<std::vector<int>> gen(n);
     std::vector<bool> eos(n, false);

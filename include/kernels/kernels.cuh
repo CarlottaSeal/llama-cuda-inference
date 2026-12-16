@@ -113,6 +113,14 @@ void launch_flash_attention_gqa(half* out, const half* Q, const half* K, const h
 // table) K/V are a paged pool, otherwise contiguous rows.
 bool flash_prefill_supported(int num_q_heads, int num_kv_heads, int head_dim);
 void launch_flash_prefill(half* out, const half* Q, const half* K, const half* V, int seq_len, int kv_len, int num_q_heads, int num_kv_heads, int head_dim, float scale, const int* pages = nullptr);
+// The same over a quantized paged cache (head_dim 64): positions [0, done) of page table row
+// `row` of kv are dequantized as they are loaded (appended as in dequant_kv), positions
+// [done, kv_len) are FP16 rows k_new / v_new + (p - done)·new_stride. Bit-identical to
+// dequant_kv into staging rows followed by launch_flash_prefill.
+struct PagedKV;
+void launch_flash_prefill_quant(half* out, const half* Q, const PagedKV& kv, int row, int done, int appended,
+                                const half* k_new, const half* v_new, int new_stride, int seq_len, int kv_len,
+                                int num_q_heads, float scale);
 // Split-KV decode attention (seq_len = 1): head_dim 64, 4 Q heads per KV head, <= 8 KV heads.
 bool flash_decode_supported(int num_q_heads, int num_kv_heads, int head_dim);
 void launch_flash_decode(half* out, const half* Q, const half* K, const half* V, int kv_len, int num_q_heads, int num_kv_heads, int head_dim, float scale);

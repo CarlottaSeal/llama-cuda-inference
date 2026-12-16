@@ -1,7 +1,10 @@
 #include "kernels/kernels.cuh"
 #include "utils/cuda_utils.cuh"
 #include "kernels/mma_ptx.cuh"
+#include "kernels/kv_quant.cuh"
+#include <algorithm>
 #include <cfloat>
+#include <cuda_fp8.h>
 
 // ============================================================
 //  Attention Kernels with GQA support
@@ -535,6 +538,8 @@ flash_decode_kernel(half* __restrict__ O, const half* __restrict__ Q,
 //    - FP16 output
 //    - paged K/V (optional): position p is row pages[p / KV_PAGE]·KV_PAGE
 //      + p % KV_PAGE of the pool, for a chunked prefill into its own pages
+//    - the K/V source is a template: the engine's FP16 cache (cp.async),
+//      or a quantized pool dequantized on the way into shared memory
 // ============================================================
 
 namespace fa {
@@ -550,26 +555,177 @@ constexpr int SMEM_HALVES = 2 * BC * D + (BR > 2 * BC ? BR : 2 * BC) * D;  // 2 
 // -inf from its bit pattern: MSVC's INFINITY macro expands to 1e300*1e300, which nvcc flags with #221
 __device__ __forceinline__ float neg_inf() { return __int_as_float(0xff800000); }
 
+// The engine's FP16 cache, [position, kv_heads·D], optionally paged
+struct CacheSrc {
+    static constexpr bool STAGED = false;
+    const half* K;
+    const half* V;
+    const int* pages;
+    int kv_stride;
+    __device__ __forceinline__ void load(half* sK, half* sV, int j0, int kv_end, int kvh, int tid) const {
+        for (int c = tid; c < BC * D / 8; c += T) {
+            int b = c / (D / 8), d = c % (D / 8) * 8;
+            bool in = j0 + b < kv_end;
+            int row = in ? j0 + b : 0;
+            if (pages) row = pages[row / KV_PAGE] * KV_PAGE + row % KV_PAGE;
+            size_t src = (size_t)row * kv_stride + kvh * D + d;
+            cp_async16(sK + swz<D>(b, d), K + src, in);
+            cp_async16(sV + swz<D>(b, d), V + src, in);
+        }
+    }
+};
+
+// A paged pool [pages, kv_heads, PAGE, D] for positions [0, done) of page table row `row`,
+// FP16 rows k_new / v_new (row p - done) after that
+struct PoolBase {
+    PagedKV kv;
+    int row, done, appended;
+    const half* k_new;
+    const half* v_new;
+    int new_stride;
+    __device__ __forceinline__ size_t prow(int p, int kvh) const {
+        return ((size_t)kv.pages[row * kv.page_stride + p / PAGE] * kv.kv_heads + kvh) * PAGE + p % PAGE;
+    }
+};
+
+// FP16 pool: both parts by cp.async
+struct PoolF16Src : PoolBase {
+    static constexpr bool STAGED = false;
+    __device__ __forceinline__ void load(half* sK, half* sV, int j0, int kv_end, int kvh, int tid) const {
+        for (int c = tid; c < BC * D / 8; c += T) {
+            const int b = c / (D / 8), d = c % (D / 8) * 8, p = j0 + b;
+            const half *k = static_cast<const half*>(kv.k), *v = static_cast<const half*>(kv.v);
+            size_t o = 0;
+            if (p < kv_end && p >= done) k = k_new, v = v_new, o = (size_t)(p - done) * new_stride + kvh * D + d;
+            else if (p < kv_end)         o = prow(p, kvh) * D + d;
+            cp_async16(sK + swz<D>(b, d), k + o, p < kv_end);
+            cp_async16(sV + swz<D>(b, d), v + o, p < kv_end);
+        }
+    }
+};
+
+// INT8 / FP8 / KIVI4 pool: a tile's bytes and scales go to a raw stage by cp.async, one tile
+// ahead; convert() turns the raw stage into the FP16 tile before it is used. Same arithmetic
+// as dequant_kv, so the tile holds exactly what the dequantized staging rows would.
+template <KvType E>
+struct QuantSrc : PoolBase {
+    static constexpr bool STAGED = true;
+    static constexpr bool KIVI = E == KvType::KIVI4;
+    static constexpr int RB = KIVI ? D / 2 : D;                 // bytes per position per head
+    static constexpr int KS = KIVI ? 2 * D * 2 : PAGE * 4;      // K scale bytes per page
+    static constexpr int VS = PAGE * 4;                         // V scale bytes per page
+    static constexpr int NP = BC / PAGE;                        // pages per tile
+    static constexpr int RAW_K = 0, RAW_V = BC * RB, RAW_KS = 2 * BC * RB, RAW_VS = RAW_KS + NP * KS;
+    static constexpr int RAW = RAW_VS + NP * VS;                // bytes per raw stage
+
+    __device__ __forceinline__ void load_raw(unsigned char* raw, int j0, int kv_end, int kvh, int tid) const {
+        const int pend = min(kv_end, done);
+        const unsigned char *k = static_cast<const unsigned char*>(kv.k), *v = static_cast<const unsigned char*>(kv.v);
+        for (int c = tid; c < BC * RB / 16; c += T) {
+            const int b = c / (RB / 16), part = c % (RB / 16) * 16, p = j0 + b;
+            const size_t o = p < pend ? prow(p, kvh) * RB + part : 0;
+            cp_async16(raw + RAW_K + b * RB + part, k + o, p < pend);
+            cp_async16(raw + RAW_V + b * RB + part, v + o, p < pend);
+        }
+        const unsigned char *ks = static_cast<const unsigned char*>(kv.k_scale), *vs = static_cast<const unsigned char*>(kv.v_scale);
+        for (int c = tid; c < NP * (KS + VS) / 16; c += T) {
+            const bool is_k = c < NP * KS / 16;
+            const int cc = is_k ? c : c - NP * KS / 16, per = (is_k ? KS : VS) / 16;
+            const int pg = cc / per, part = cc % per * 16, p = j0 + pg * PAGE;
+            const size_t o = p < pend ? prow(p, kvh) / PAGE * (is_k ? KS : VS) + part : 0;
+            cp_async16(raw + (is_k ? RAW_KS + pg * KS : RAW_VS + pg * VS) + part, (is_k ? ks : vs) + o, p < pend);
+        }
+    }
+
+    __device__ __forceinline__ static uint4 pack8(const float* f) {
+        uint4 u;
+        u.x = pack_half2(f[0], f[1]); u.y = pack_half2(f[2], f[3]);
+        u.z = pack_half2(f[4], f[5]); u.w = pack_half2(f[6], f[7]);
+        return u;
+    }
+    __device__ __forceinline__ static void fp8x8(uint2 w, float s, float* f) {
+        const unsigned x[2] = { w.x, w.y };
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const __half2_raw r = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(x[i / 2] >> (16 * (i & 1)) & 0xffff), __NV_E4M3);
+            const float2 a = __half22float2(*reinterpret_cast<const half2*>(&r));
+            f[2 * i] = a.x * s, f[2 * i + 1] = a.y * s;
+        }
+    }
+
+    __device__ __forceinline__ void convert(half* sK, half* sV, const unsigned char* raw, int j0, int kv_end, int kvh,
+                                            int tid) const {
+        for (int c = tid; c < BC * D / 8; c += T) {
+            const int b = c / (D / 8), d = c % (D / 8) * 8, p = j0 + b;
+            uint4 ku = make_uint4(0, 0, 0, 0), vu = ku;
+            if (p < kv_end && p >= done) {
+                const size_t o = (size_t)(p - done) * new_stride + kvh * D + d;
+                ku = *reinterpret_cast<const uint4*>(k_new + o);
+                vu = *reinterpret_cast<const uint4*>(v_new + o);
+            } else if (p < kv_end) {
+                float kf[8], vf[8];
+                if constexpr (KIVI) {
+                    if ((p / PAGE + 1) * PAGE <= appended) {
+                        const half* sm = reinterpret_cast<const half*>(raw + RAW_KS + b / PAGE * KS);
+                        const unsigned w = *reinterpret_cast<const unsigned*>(raw + RAW_K + b * RB + d / 2);
+                        #pragma unroll
+                        for (int i = 0; i < 8; i++)
+                            kf[i] = (float)(w >> (4 * i) & 15) * __half2float(sm[d + i]) + __half2float(sm[D + d + i]);
+                        ku = pack8(kf);
+                    } else {   // the last, partial page: FP16 in the residual slot
+                        const int slot = kv.res_slot ? kv.res_slot[row] : row;
+                        ku = *reinterpret_cast<const uint4*>(kv.k_res + (((size_t)slot * kv.kv_heads + kvh) * PAGE + p % PAGE) * D + d);
+                    }
+                    const half2 sm = reinterpret_cast<const half2*>(raw + RAW_VS)[b];
+                    const unsigned w = *reinterpret_cast<const unsigned*>(raw + RAW_V + b * RB + d / 2);
+                    #pragma unroll
+                    for (int i = 0; i < 8; i++) vf[i] = (float)(w >> (4 * i) & 15) * __low2float(sm) + __high2float(sm);
+                    vu = pack8(vf);
+                } else {
+                    const uint2 kw = *reinterpret_cast<const uint2*>(raw + RAW_K + b * RB + d);
+                    const uint2 vw = *reinterpret_cast<const uint2*>(raw + RAW_V + b * RB + d);
+                    const float ks = reinterpret_cast<const float*>(raw + RAW_KS)[b];
+                    const float vs = reinterpret_cast<const float*>(raw + RAW_VS)[b];
+                    if constexpr (E == KvType::INT8) {
+                        #pragma unroll
+                        for (int i = 0; i < 8; i++) {
+                            kf[i] = (float)(signed char)((i < 4 ? kw.x : kw.y) >> (8 * (i & 3))) * ks;
+                            vf[i] = (float)(signed char)((i < 4 ? vw.x : vw.y) >> (8 * (i & 3))) * vs;
+                        }
+                    } else {
+                        fp8x8(kw, ks, kf);
+                        fp8x8(vw, vs, vf);
+                    }
+                    ku = pack8(kf);
+                    vu = pack8(vf);
+                }
+            }
+            *reinterpret_cast<uint4*>(sK + swz<D>(b, d)) = ku;
+            *reinterpret_cast<uint4*>(sV + swz<D>(b, d)) = vu;
+        }
+    }
+};
+
 }  // namespace fa
 
+template <class Src>
 __global__ void __launch_bounds__(fa::T)
 flash_prefill_kernel(half* __restrict__ O, const half* __restrict__ Q,
-                     const half* __restrict__ K, const half* __restrict__ V,
-                     int seq_len, int kv_len, int num_q_heads, int num_kv_heads, float scale,
-                     const int* __restrict__ pages) {
+                     int seq_len, int kv_len, int num_q_heads, int num_kv_heads, float scale, const Src src) {
     using namespace fa;
     constexpr int KD = D / 16, NS = BC / 8, NO = D / 8;
 
     const int qh  = blockIdx.y;
     const int kvh = qh / (num_q_heads / num_kv_heads);
     const int q_stride  = num_q_heads * D;
-    const int kv_stride = num_kv_heads * D;
     const int start = kv_len - seq_len;          // position of query row 0
-    Q += qh * D;  O += qh * D;  K += kvh * D;  V += kvh * D;
+    Q += qh * D;  O += qh * D;
 
     extern __shared__ __align__(16) unsigned char smem_raw[];
     half* sKV = reinterpret_cast<half*>(smem_raw);
     half* sQ  = sKV + 2 * BC * D;
+    // Staged sources: one FP16 tile at sKV; the raw stages reuse Q's space once Q is in registers
+    unsigned char* sRaw = reinterpret_cast<unsigned char*>(sQ);
 
     const int tid = threadIdx.x, lane = tid & 31;
     const int wr = (tid >> 5) * 16;               // this warp's first row in the tile
@@ -581,16 +737,11 @@ flash_prefill_kernel(half* __restrict__ O, const half* __restrict__ Q,
     const int pos1 = pos0 + 8;
 
     auto load_kv = [&](int j0, int st) {
-        half* sK = sKV + st * 2 * BC * D;
-        half* sV = sK + BC * D;
-        for (int c = tid; c < BC * D / 8; c += T) {
-            int b = c / (D / 8), d = c % (D / 8) * 8;
-            bool in = j0 + b < kv_end;
-            int row = in ? j0 + b : 0;
-            if (pages) row = pages[row / KV_PAGE] * KV_PAGE + row % KV_PAGE;
-            size_t src = (size_t)row * kv_stride + d;
-            cp_async16(sK + swz<D>(b, d), K + src, in);
-            cp_async16(sV + swz<D>(b, d), V + src, in);
+        if constexpr (Src::STAGED) {
+            src.load_raw(sRaw + st * Src::RAW, j0, kv_end, kvh, tid);
+        } else {
+            half* sK = sKV + st * 2 * BC * D;
+            src.load(sK, sK + BC * D, j0, kv_end, kvh, tid);
         }
         cp_async_commit();
     };
@@ -601,14 +752,18 @@ flash_prefill_kernel(half* __restrict__ O, const half* __restrict__ Q,
         cp_async16(sQ + swz<D>(r, d), Q + (size_t)(in ? i0 + r : 0) * q_stride + d, in);
     }
     cp_async_commit();
-    load_kv(0, 0);
-    cp_async_wait<1>();   // Q is in; tile 0 may still be in flight
+    if constexpr (!Src::STAGED) load_kv(0, 0);
+    cp_async_wait<Src::STAGED ? 0 : 1>();   // Q is in; tile 0 may still be in flight
     __syncthreads();
 
     uint32_t qf[KD][4];
     #pragma unroll
     for (int kk = 0; kk < KD; ++kk)
         ldsm_x4(qf[kk], sQ + swz<D>(wr + (lane & 15), kk * 16 + (lane >> 4) * 8));
+    if constexpr (Src::STAGED) {
+        __syncthreads();
+        load_kv(0, 0);
+    }
 
     float o[NO][4] = {};
     float m[2] = { neg_inf(), neg_inf() };
@@ -621,6 +776,11 @@ flash_prefill_kernel(half* __restrict__ O, const half* __restrict__ Q,
         cp_async_wait<1>();
         __syncthreads();
         const half* sK = sKV + st * 2 * BC * D;
+        if constexpr (Src::STAGED) {
+            src.convert(sKV, sKV + BC * D, sRaw + st * Src::RAW, j0, kv_end, kvh, tid);
+            __syncthreads();
+            sK = sKV;
+        }
         const half* sV = sK + BC * D;
 
         // S = Q K^T
@@ -713,8 +873,33 @@ void launch_flash_prefill(half* out, const half* Q, const half* K, const half* V
     (void)head_dim;  // fixed by flash_prefill_supported
     constexpr size_t smem = (size_t)fa::SMEM_HALVES * sizeof(half);  // 32 KB
     dim3 grid(cdiv(seq_len, fa::BR), num_q_heads);
-    flash_prefill_kernel<<<grid, fa::T, smem>>>(out, Q, K, V, seq_len, kv_len,
-                                                num_q_heads, num_kv_heads, scale, pages);
+    flash_prefill_kernel<<<grid, fa::T, smem>>>(out, Q, seq_len, kv_len, num_q_heads, num_kv_heads, scale,
+                                                fa::CacheSrc{K, V, pages, num_kv_heads * fa::D});
+}
+
+namespace {
+template <class S>
+void launch_prefill_src(half* out, const half* Q, int seq_len, int kv_len, int num_q_heads, int num_kv_heads, float scale,
+                        const S& src) {
+    size_t smem = (size_t)fa::SMEM_HALVES * sizeof(half);
+    if constexpr (S::STAGED)   // one FP16 tile, then Q or the two raw stages
+        smem = 2 * fa::BC * fa::D * sizeof(half) + std::max((size_t)fa::BR * fa::D * sizeof(half), (size_t)2 * S::RAW);
+    dim3 grid(cdiv(seq_len, fa::BR), num_q_heads);
+    flash_prefill_kernel<<<grid, fa::T, smem>>>(out, Q, seq_len, kv_len, num_q_heads, num_kv_heads, scale, src);
+}
+}  // namespace
+
+void launch_flash_prefill_quant(half* out, const half* Q, const PagedKV& kv, int row, int done, int appended,
+                                const half* k_new, const half* v_new, int new_stride, int seq_len, int kv_len,
+                                int num_q_heads, float scale) {
+    const fa::PoolBase base{kv, row, done, appended, k_new, v_new, new_stride};
+    const int h = kv.kv_heads;
+    switch (kv.type) {
+    case KvType::FP16:  launch_prefill_src(out, Q, seq_len, kv_len, num_q_heads, h, scale, fa::PoolF16Src{base}); break;
+    case KvType::INT8:  launch_prefill_src(out, Q, seq_len, kv_len, num_q_heads, h, scale, fa::QuantSrc<KvType::INT8>{base}); break;
+    case KvType::FP8:   launch_prefill_src(out, Q, seq_len, kv_len, num_q_heads, h, scale, fa::QuantSrc<KvType::FP8>{base}); break;
+    case KvType::KIVI4: launch_prefill_src(out, Q, seq_len, kv_len, num_q_heads, h, scale, fa::QuantSrc<KvType::KIVI4>{base}); break;
+    }
 }
 
 bool flash_decode_supported(int num_q_heads, int num_kv_heads, int head_dim) {

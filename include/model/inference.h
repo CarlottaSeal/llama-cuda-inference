@@ -135,6 +135,9 @@ public:
     // budget up front; when the pool runs dry the newest sequence is preempted and
     // recomputed later
     void set_lazy_pages(bool on) { lazy_pages_ = on; }
+    // Quantized cache: prefill attention over a cached prefix or earlier pieces reads their
+    // pages directly instead of dequantizing them into the FP16 staging rows first
+    void set_direct_prefill(bool on) { direct_prefill_ = on; }
 
     // Use flash attention instead of naive
     void set_use_flash(bool use_flash) { use_flash_ = use_flash; }
@@ -219,6 +222,7 @@ private:
     int kv_len_ = 0;
     int chunk_ = 0;
     bool lazy_pages_ = false;
+    bool direct_prefill_ = false;
     float temperature_ = 0.0f, top_p_ = 1.0f;
     unsigned long long seed_ = 0;
     bool kv_quant_ = false;

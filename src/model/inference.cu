@@ -464,9 +464,9 @@ void LlamaInference::forward_impl(const LlamaWeights& weights, int seq_len, int 
     // ---- Step 2: Transformer layers ----
     for (int l = 0; l < C::num_layers; l++) {
         const auto& layer = weights.layers[l];
-        if (paged_prefill && start_pos > 0 && kv_quant_)
-            dequant_kv(buf_.kv_stage_k, buf_.kv_stage_v, kvq(l), 0, start_pos, start_pos);
-        else if (paged_prefill && start_pos > 0)
+        if (paged_prefill && start_pos > 0 && kv_quant_) {
+            if (!direct_prefill_) dequant_kv(buf_.kv_stage_k, buf_.kv_stage_v, kvq(l), 0, start_pos, start_pos);
+        } else if (paged_prefill && start_pos > 0)
             launch_kv_page_copy(buf_.kv_cache_k[l], buf_.kv_cache_v[l], buf_.kv_stage_k, buf_.kv_stage_v,
                                 pages, 0, start_pos, C::kv_dim, false);
 
@@ -516,6 +516,12 @@ void LlamaInference::forward_impl(const LlamaWeights& weights, int seq_len, int 
                 kv_k(l), kv_v(l),
                 d_pos, max_seq_, C::num_q_heads, C::num_kv_heads, C::head_dim, scale,
                 nb, pages, page_stride_);
+        } else if (paged_prefill && start_pos > 0 && kv_quant_ && direct_prefill_) {
+            // The cached prefix straight from its quantized pages, this prompt's rows from staging
+            launch_flash_prefill_quant(buf_.attn_out, buf_.q, kvq(l), 0, start_pos, start_pos,
+                                       buf_.kv_stage_k + (size_t)start_pos * C::kv_dim,
+                                       buf_.kv_stage_v + (size_t)start_pos * C::kv_dim, C::kv_dim, seq_len, kv_len,
+                                       C::num_q_heads, scale);
         } else if (use_flash_ && seq_len == 1 &&
             flash_decode_supported(C::num_q_heads, C::num_kv_heads, C::head_dim)) {
             launch_flash_decode(
@@ -992,10 +998,11 @@ void LlamaInference::mixed_step(const LlamaWeights& weights, int nb, int rows, c
         gemm(buf_.qkv, buf_.hidden2, layer.qkv_proj, rows, C::qkv_dim, C::hidden_size);
         if (kv_quant_) {
             // Quantized cache: the rows' new K/V go to kv_mix in row order and are appended to
-            // their pages. The decode rows attend through the quantized pages; each piece gets
-            // its prompt's earlier positions dequantized into the staging rows, followed by its
-            // own new rows in FP16 (as a whole-prompt prefill sees them), and the prefill
-            // attention reads those.
+            // their pages. The decode rows attend through the quantized pages; each piece's
+            // prefill attention sees its prompt's earlier positions dequantized and its own new
+            // rows in FP16 (as a whole-prompt prefill sees them): either dequant_kv into the
+            // staging rows plus a copy of the new rows, or (direct_prefill_) the attention
+            // kernel reading the pages and kv_mix itself.
             mix_qkv_rope_kernel<<<rows, 256>>>(buf_.q, buf_.kv_mix_k, buf_.kv_mix_v, buf_.qkv,
                                               buf_.d_mix_pos, buf_.d_iota, C::rope_theta, rs);
             PagedKV kv = buf_.kvq[l];
@@ -1004,6 +1011,13 @@ void LlamaInference::mixed_step(const LlamaWeights& weights, int nb, int rows, c
             if (nb > 0) decode_attn(buf_.attn_out, buf_.q, kv, nb, max_seq_, scale, true);
             for (const MixPiece& pc : pieces) {
                 const int row = (int)((pc.pages - buf_.d_pages) / page_stride_), done = pc.kv_end - pc.rows;
+                if (direct_prefill_) {
+                    launch_flash_prefill_quant(buf_.attn_out + (size_t)pc.row * C::q_dim, buf_.q + (size_t)pc.row * C::q_dim,
+                                               kv, row, done, pc.kv_end, buf_.kv_mix_k + (size_t)pc.row * C::kv_dim,
+                                               buf_.kv_mix_v + (size_t)pc.row * C::kv_dim, C::kv_dim, pc.rows, pc.kv_end,
+                                               C::num_q_heads, scale);
+                    continue;
+                }
                 dequant_kv(buf_.kv_stage_k, buf_.kv_stage_v, kv, row, done, pc.kv_end);
                 const size_t n = (size_t)pc.rows * C::kv_dim * sizeof(half);
                 CUDA_CHECK(cudaMemcpyAsync(buf_.kv_stage_k + (size_t)done * C::kv_dim, buf_.kv_mix_k + (size_t)pc.row * C::kv_dim,
