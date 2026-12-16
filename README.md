@@ -269,6 +269,7 @@ llama-cuda-inference/
     ├── test_kernels.cu                 # Per-kernel unit tests with CPU reference
     ├── bench_gemm.cu                   # Prefill GEMM timing, stream-K off vs on
     ├── bench_gemv.cu                   # Decode GEMV timing per batch size
+    ├── bench_persist.cu                # A layer's GEMVs as one persistent kernel vs a CUDA graph
     └── tokenizer_check.cpp             # Tokenizer cases with ids from HF
 ```
 
@@ -1625,6 +1626,48 @@ Cost (decode, 300 new tokens): one sequence 267–275 → 263 tok/s (~0.1 ms per
 top-p 1 the step is 4.60 ms. `compute-sanitizer` memcheck: 0 errors on the unit tests, batch mode
 with chunk 64, and lookup with sampling.
 
+### Persistent decode GEMVs
+
+The last idea for the decode step was a persistent kernel: one launch that streams every
+layer's weights, so the step has no kernel boundaries. Before building it into the engine I
+measured the part it could win in `tests/bench_persist.cu`: 16 layers of the four decode GEMVs
+(QKV with RMSNorm, o with the residual, gate/up with RMSNorm and SwiGLU, down with the
+residual), attention and the LM head left out, 1.95 GB of distinct weights.
+
+- **Graph**: the engine's GEMV kernels, 64 launches in one CUDA graph.
+- **Persistent**: one cooperative launch, one block per SM, a grid barrier between GEMVs
+  (atomic arrival count and a generation flag). Each block streams its share of every GEMV,
+  in 64-row × 64-column units, through a cp.async ring in shared memory. The ring runs ahead
+  across the barrier, because the next GEMV's weights don't depend on the activations. After a
+  barrier every block rebuilds the GEMV's input from FP32 partial sums: the residual add, the
+  RMSNorm, or SwiGLU. Partial sums are added with atomicAdd, so the order is not fixed;
+  the engine would need a fixed-order reduction on top. The first GEMV matches `launch_gemv`
+  to 7.5e-6.
+- **Ceilings**: a plain read kernel over the same 64 buffers, once as 64 launches and once as
+  a single launch.
+
+Best of 30 per run, 4 runs:
+
+| | ms | GB/s |
+|---|---|---|
+| plain read, one launch | 2.300–2.309 | 843–846 |
+| plain read, 64 launches | 2.494–2.508 | 776–780 |
+| graph (engine GEMVs) | 2.518–2.526 | 770–773 |
+| persistent, ring of 10 units (80 KB) | 2.542–2.558 | 761–766 |
+| persistent, ring of 6 units | 2.553–2.564 | |
+| persistent, ring of 4 units | 2.561–2.579 | |
+| persistent, 32-row units, ring of 8 | 2.569–2.583 | |
+
+The graph's GEMVs are within 1% of reading the same 64 buffers with 64 launches; the gap to
+one launch, 8.5%, is what the kernel boundaries cost, about 3.3 µs each. The persistent kernel
+doesn't recover it. Timed with `%globaltimer` inside the kernel, each GEMV spends on average
+1.8–2.3 µs waiting at the barrier and 2.2 µs rebuilding its input in every block, then streams
+its weights at the full rate (35.8 µs on average with the ring of 10). A barrier plus the input
+costs about as much as a kernel boundary, and every GEMV needs one, because each needs the whole
+previous output. Hiding it would mean deep enough prefetch to keep DRAM busy through ~4 µs per
+GEMV, while the input vector (16 KB for down) already takes shared memory from the ring. On top
+of that comes the fixed-order reduction the engine needs. So it stays a benchmark.
+
 ## Known Optimization Opportunities
 
 Done:
@@ -1661,7 +1704,7 @@ Not implemented yet, in the order the measurements suggest:
    - The same plus an L2 prefetch of each block's weight rows before the wait: decode ~282 → ~238 tok/s.
    - Loading the first 4 weight rows per thread into registers before the RMSNorm prologue: step span 3.28 → 3.30 ms in nsys, and +0.6% end to end over 6 interleaved runs, within run-to-run spread.
 
-   Removing the ramp would take a persistent kernel that streams a whole layer's weights in one launch, for at most ~4%.
+   A persistent kernel was the remaining idea; measured in isolation it is 1–2% slower than the graph (see [Persistent decode GEMVs](#persistent-decode-gemvs)), so it was not built into the engine.
 
 2. **Scheduling around prefill** — Preemption recomputes; swapping a preempted sequence's pages to host memory would avoid the 5576–8000 recomputed tokens at the price of PCIe copies, and the victim is simply the newest sequence. Lazy pages need chunked prefill. Prefix caching matches whole pages only, so up to 31 shared tokens past the last full page are prefilled again. With the quantized cache a chunked prompt's earlier pieces are dequantized for every piece (+9–11% prefill time for a 32K prompt in pieces of 256); reading the pages in the attention kernel saves 2–6% (INT8, FP8) at chunk 256 only, because every block of query rows converts the same tiles again. A prefill split over the KV length, as decode is, would give small pieces more blocks. Chunked prefill does not yet shrink the activation buffers, which are still sized for the longest prompt.
 
