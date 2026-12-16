@@ -121,6 +121,10 @@ public:
     // Chunked prefill in generate_batch: a prompt is prefilled in pieces, each in one step
     // with the decoding rows, at most `tokens` rows per step (0 = whole prompts, alone)
     void set_prefill_chunk(int tokens) { chunk_ = tokens; }
+    // With chunked prefill: a sequence gets KV pages as it grows instead of its whole
+    // budget up front; when the pool runs dry the newest sequence is preempted and
+    // recomputed later
+    void set_lazy_pages(bool on) { lazy_pages_ = on; }
 
     // Use flash attention instead of naive
     void set_use_flash(bool use_flash) { use_flash_ = use_flash; }
@@ -164,6 +168,8 @@ public:
         double prefill_ms = 0;  // host time in admissions (prefill + first token)
         int mixed_steps = 0;    // chunked prefill: steps that carried a prompt chunk
         double mixed_ms = 0;    // host time in those steps
+        int preemptions = 0;    // lazy pages: sequences sent back to the queue
+        int recompute_tokens = 0; // lazy pages: tokens prefilled again after preemption
     };
     BatchStats generate_batch(const LlamaWeights& weights, const std::vector<std::vector<int>>& prompts,
                               const std::vector<int>& max_new, int max_rows,
@@ -186,6 +192,7 @@ private:
     int page_stride_ = 0;          // page table entries per row: pages of a max_seq sequence
     int kv_len_ = 0;
     int chunk_ = 0;
+    bool lazy_pages_ = false;
     bool kv_quant_ = false;
     KvType kv_type_ = KvType::FP16;
     size_t kv_cache_bytes_ = 0;

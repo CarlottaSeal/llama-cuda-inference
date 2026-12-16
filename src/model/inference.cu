@@ -29,6 +29,8 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <deque>
+#include <climits>
 #include <chrono>
 
 // ============================================================
@@ -951,6 +953,7 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
         int left;                // tokens still to produce; 0 = finished
         std::vector<int> pages;
         int slot = 0;            // quantized cache: KIVI4 residual slot, fixed for the sequence
+        std::vector<int> toks;   // chunked: prompt and the tokens given so far (to recompute it)
     };
     if (kv_quant_) prefix_cache = false;
     std::vector<int> free_slots;
@@ -1023,33 +1026,85 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
     Row pf{};
     bool pf_on = false;
     int pf_done = 0;
+    // Lazy pages: a row holds pages up to a little past its position, and a sequence waits
+    // until its prompt's pages fit with one page to spare per running row. When a row
+    // needs a page and none is left, the newest sequence is preempted: its pages go back
+    // (its full pages stay cached, so with the prefix cache on it may not be recomputed
+    // whole) and it waits at the head of the queue with its prompt and tokens so far.
+    const bool lazy = chunked && lazy_pages_;
+    const int lookahead = 2 * KV_PAGE;
+    struct Waiting { int seq; std::vector<int> toks; int left; };
+    std::deque<Waiting> waiting;
     auto start_prefill = [&]() {
-        if (pf_on || (int)rows.size() >= max_rows || next >= n) return;
-        const std::vector<int>& p = prompts[next];
-        const int len = (int)p.size();
-        const int budget = std::min(max_new[next], max_seq_ - len);
-        if (len < 1 || budget < 1) {
-            fprintf(stderr, "generate_batch: prompt %d (%d tokens) skipped, max_seq is %d\n", next, len, max_seq_);
-            next++;
-            return;
-        }
-        std::vector<int> shared = pool.match(p, len - 1);
-        const int need = cdiv(len + budget, KV_PAGE) - (int)shared.size();
-        if (pool.available() < need) {
-            pool.release(shared);
-            if (rows.empty()) {
-                fprintf(stderr, "generate_batch: prompt %d needs %d KV pages, the pool has %d\n", next, need, kv_pages_);
-                exit(1);
+        while (!pf_on && (int)rows.size() < max_rows && (!waiting.empty() || next < n)) {
+            Waiting w;
+            if (!waiting.empty()) {
+                w = std::move(waiting.front());
+            } else {
+                w = {next, prompts[next], std::min(max_new[next], max_seq_ - (int)prompts[next].size())};
+                if (w.toks.empty() || w.left < 1) {
+                    fprintf(stderr, "generate_batch: prompt %d (%d tokens) skipped, max_seq is %d\n", next,
+                            (int)w.toks.size(), max_seq_);
+                    next++;
+                    continue;
+                }
             }
-            return;
+            const int len = (int)w.toks.size();
+            std::vector<int> shared = pool.match(w.toks, len - 1);
+            const int need = cdiv(lazy ? len : len + w.left, KV_PAGE) - (int)shared.size();
+            if (pool.available() < need + (lazy ? (int)rows.size() : 0)) {
+                pool.release(shared);
+                if (rows.empty()) {
+                    fprintf(stderr, "generate_batch: prompt %d needs %d KV pages, the pool has %d\n", w.seq, need, kv_pages_);
+                    exit(1);
+                }
+                if (!waiting.empty()) waiting.front() = std::move(w);
+                return;
+            }
+            const bool again = !waiting.empty();
+            if (again) waiting.pop_front();
+            else       next++;
+            pf = Row{w.seq, len, 0, w.left, std::move(shared)};
+            pf.toks = std::move(w.toks);
+            pf_done = (int)pf.pages.size() * KV_PAGE;
+            for (int i = 0; i < need; i++) pf.pages.push_back(pool.alloc());
+            st.peak_pages = std::max(st.peak_pages, pool.held());
+            st.cached_tokens += pf_done;
+            st.prefill_tokens += len - pf_done;
+            if (again) st.recompute_tokens += len - pf_done;
+            pf_on = true;
         }
-        pf = Row{next++, len, 0, budget, std::move(shared)};
-        pf_done = (int)pf.pages.size() * KV_PAGE;
-        for (int i = 0; i < need; i++) pf.pages.push_back(pool.alloc());
+    };
+    auto preempt_newest = [&]() {
+        Row r;
+        int done;
+        if (pf_on) r = std::move(pf), done = pf_done, pf_on = false;
+        else       r = std::move(rows.back()), done = r.pos, rows.pop_back();
+        pool.publish(r.toks, r.pages, done / KV_PAGE);
+        pool.release(r.pages);
+        waiting.push_front({r.seq, std::move(r.toks), r.left});
+        st.preemptions++;
+    };
+    // Every row needs a page for its position; then, while pages are free, it gets them up
+    // to `lookahead` positions ahead so a decode run is not cut at each page boundary
+    auto grow = [&]() {
+        for (size_t b = 0; b < rows.size(); b++) {
+            while ((int)rows[b].pages.size() * KV_PAGE <= rows[b].pos) {
+                if (pool.available() > 0) { rows[b].pages.push_back(pool.alloc()); continue; }
+                if (rows.size() == 1 && !pf_on) {
+                    fprintf(stderr, "generate_batch: sequence %d needs more KV pages than the pool has (%d)\n",
+                            rows[b].seq, kv_pages_);
+                    exit(1);
+                }
+                const bool self = !pf_on && b + 1 == rows.size();
+                preempt_newest();
+                if (self) break;
+            }
+        }
+        for (Row& r : rows)
+            while (pool.available() > 0 && (int)r.pages.size() * KV_PAGE < r.pos + std::min(r.left, lookahead))
+                r.pages.push_back(pool.alloc());
         st.peak_pages = std::max(st.peak_pages, pool.held());
-        st.cached_tokens += pf_done;
-        st.prefill_tokens += len - pf_done;
-        pf_on = true;
     };
     auto pool_row = [](const Row& r, int pos) { return r.pages[pos / KV_PAGE] * KV_PAGE + pos % KV_PAGE; };
 
@@ -1057,12 +1112,16 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
     for (;;) {
         if (chunked) start_prefill();
         else         admit();
-        if (rows.empty() && !pf_on) break;
+        if (lazy) grow();
+        if (rows.empty() && !pf_on) {
+            if (waiting.empty()) break;
+            continue;
+        }
         const int nb = (int)rows.size();
 
         if (pf_on) {
             auto t0 = std::chrono::high_resolution_clock::now();
-            const std::vector<int>& p = prompts[pf.seq];
+            const std::vector<int>& p = pf.toks;
             const int len = (int)p.size(), take = std::min(budget_rows - nb, len - pf_done), T = nb + take;
             const bool last = pf_done + take == len;
             h_tok.assign(T, 0); h_pos.assign(T, 0); h_prow.assign(T, 0);
@@ -1096,6 +1155,7 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
                 Row& r = rows[b];
                 r.pos++;
                 r.tok = h_out[b];
+                r.toks.push_back(r.tok);
                 r.left--;
                 if (!on_token(r.seq, r.tok)) r.left = 0;
             }
@@ -1103,6 +1163,7 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
             if (last) {
                 pf.tok = h_out[nb];
                 pool.publish(p, pf.pages, len / KV_PAGE);
+                pf.toks.push_back(pf.tok);
                 pf.left--;
                 if (!on_token(pf.seq, pf.tok)) pf.left = 0;
                 if (pf.left == 0) pool.release(pf.pages);
@@ -1142,14 +1203,20 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
                 if (r.left == 0) continue;
                 r.pos++;
                 r.tok = t[b];
+                if (chunked) r.toks.push_back(r.tok);
                 r.left--;
                 if (!on_token(r.seq, r.tok)) r.left = 0;
                 if (r.left == 0) ended = true;
             }
         };
+        // Lazy pages: every row of the batch writes K/V each step, ended or not, so the run
+        // stops before any row passes its last page
+        int room = INT_MAX;
+        if (lazy)
+            for (const Row& r : rows) room = std::min(room, (int)r.pages.size() * KV_PAGE - r.pos);
         int launched = 0, waited = 0;
         while (!ended) {
-            while (launched - waited < 2) {
+            while (launched - waited < 2 && launched < room) {
                 bool more = false;   // does a row need more tokens than the steps in flight give?
                 for (const Row& r : rows) more |= r.left > launched - waited;
                 if (!more) break;

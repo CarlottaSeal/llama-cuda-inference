@@ -318,6 +318,9 @@ static int run_batch(const std::string& model_dir, const std::string& path, int 
         engine.set_prefill_chunk(atoi(ch));
         if (engine.kv_quant() || !refill) printf("LLAMA_CHUNK ignored: chunked prefill needs the engine's cache and continuous batching\n");
     }
+    // LLAMA_LAZY_PAGES=1 (with LLAMA_CHUNK): KV pages on demand, preempting when the pool runs dry
+    const char* lazy = getenv("LLAMA_LAZY_PAGES");
+    engine.set_lazy_pages(lazy && lazy[0] == '1');
 
     std::vector<std::vector<int>> gen(n);
     std::vector<bool> eos(n, false);
@@ -356,6 +359,8 @@ static int run_batch(const std::string& model_dir, const std::string& path, int 
            engine.kv_cache_mb());
     if (st.mixed_steps)
         printf("Chunked:  %d steps carried prompt chunks, %.1f ms\n", st.mixed_steps, st.mixed_ms);
+    if (st.preemptions)
+        printf("Preempt:  %d preemptions, %d tokens prefilled again\n", st.preemptions, st.recompute_tokens);
     auto pct = [](std::vector<double> v, double q) {
         if (v.empty()) return 0.0;
         std::sort(v.begin(), v.end());
