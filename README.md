@@ -34,7 +34,10 @@ start with the same tokens share their cached KV pages and prefill only the rest
 as INT8, FP8 or 4-bit (KIVI) with the decode attention kernels from
 [kv-cache-lab](https://github.com/CarlottaSeal/kv-cache-lab): at 8 rows × 32K, INT8 decodes 1.51×
 and KIVI4 1.89× faster than FP16, for +0.06% and +1.0% perplexity; see
-[Quantized KV cache](#quantized-kv-cache).
+[Quantized KV cache](#quantized-kv-cache). With chunked prefill a new prompt is prefilled in
+pieces inside the decode steps, so a long prompt no longer stops the other rows: on a mixed
+workload the longest gap between two tokens of a sequence drops from ~540 to ~13 ms, at 3–5% more
+throughput; see [Chunked prefill](#chunked-prefill).
 
 ## Architecture
 
@@ -214,7 +217,9 @@ llama-cuda-inference/
 │   ├── check_tokenizer.py              # Tokenizer vs HF tokenizers (ids and pre-tokenizer pieces)
 │   ├── gen_unicode_ranges.py           # Generates include/model/unicode_ranges.h
 │   ├── long_prompts.py                 # Long book-excerpt prompts files for batch mode
-│   └── kv_matrix.ps1                   # Decode speed per KV format × context × rows
+│   ├── kv_matrix.ps1                   # Decode speed per KV format × context × rows
+│   ├── mixed_prompts.py                # Prompts of mixed lengths and budgets
+│   └── chunk_matrix.ps1                # Chunked vs whole-prompt prefill: throughput and token gaps
 │
 ├── include/
 │   ├── kernels/kernels.cuh             # All kernel launch declarations
@@ -1247,6 +1252,76 @@ query is in, while in the engine the partial last page is still FP16, so each st
 context's own K/V come from layers that already attended over quantized K/V, while the engine
 prefills the context in FP16.
 
+### Chunked prefill
+
+In continuous batching a new prompt's prefill used to run on its own while every decoding row
+waited: an 8000-token prompt stops the other sequences for ~540 ms. With `LLAMA_CHUNK=n` a prompt
+is prefilled in pieces, each piece in the same step as the decoding rows, at most n rows per step:
+
+```bash
+LLAMA_CHUNK=256 ./llama_inference ./models/Llama-3.2-1B @prompts.txt 256 8
+```
+
+- **Mixed step** (`mixed_step`). The decoding rows (one token each) and the next piece of the
+  prompt (up to n minus the decoding rows) are one batch of rows for the prefill GEMMs, so each
+  weight is read once for the step. A kernel rotates every row's Q and K at its own position and
+  writes K/V straight into that row's page. Attention is two launches: the decode rows through the
+  paged decode kernel, the piece through the Tensor Core prefill kernel, which now reads K/V
+  through the prompt's page table (one lookup per 16-byte load; unit test: bit-identical to
+  contiguous K/V, with the unused pages of the pool set to NaN). Logits for the decode rows, and
+  for the piece's last row when it ends the prompt.
+- **No staging rows.** The piece's K/V go into the prompt's pages before its attention, so the
+  earlier pieces are read in place. A prefix-cache hit simply starts the first piece after the
+  shared pages, with nothing gathered.
+- **Scheduler.** One prompt at a time is being prefilled; it joins the decoding rows when its last
+  piece is done. Steps with no prompt piece are the usual graph-replayed decode steps. Mixed steps
+  run eagerly and the host waits on each one.
+- Off with `LLAMA_KV` and with static batches (both keep whole-prompt prefill).
+
+Workload (`scripts/mixed_prompts.py`): 24 book excerpts of 500 to 8000 tokens (66,000 in total)
+with budgets of 64 to 256 new tokens, 8 rows, all queued at the start. `scripts/chunk_matrix.ps1`,
+3 interleaved runs per setting. Token gap = host time between two tokens of the same sequence;
+same = outputs identical to the whole-prompt run's:
+
+| chunk | tok/s | TTFT median | token gap p50 | gap p99 | gap max | same |
+|---|---|---|---|---|---|---|
+| off | 815–839 | 1951–2031 ms | 5.2–5.4 ms | 32–34 ms | 525–560 ms | |
+| 128 | 841–858 | 1980–2015 ms | 6.7–6.8 ms | 8.6–8.8 ms | 9.1–9.8 ms | 21/24 |
+| 256 | 846–876 | 1811–1881 ms | 5.4–5.7 ms | 12.5–13.0 ms | 13.0–13.6 ms | 21/24 |
+| 512 | 863–879 | 1825–1857 ms | 5.3–5.4 ms | 20.9–21.0 ms | 22.0–22.1 ms | 20/24 |
+| 1024 | 849–866 | 1859–1891 ms | 5.2–5.4 ms | 35.4–36.6 ms | 38.2–39.6 ms | 20/24 |
+
+The worst stall is set by the chunk: a step costs about the weights plus its rows, so n bounds the
+gap and n = 128 makes every mixed step slow enough to move the median. Throughput rises because
+the decoding rows ride on GEMMs that run anyway. In one run at n = 256 the 282 mixed steps took
+2931 ms, ~10.4 ms each for ~234 prompt tokens and ~6 decode rows. The whole-prompt run prefilled
+the same 66,024 tokens in 1932 ms (29 µs a token, ~6.8 ms for 234), so the decode rows added
+~3.6 ms to a mixed step, where a decode step of their own takes ~5.0 ms here (3212 ms for 639
+steps). In total 4938 ms against 1932 + 3212 = 5144 ms.
+
+A single 4000-token prompt with `LLAMA_NO_STREAM_K=1`: the same output with n = 256, n = 1000
+and whole-prompt prefill. The first token comes later in pieces, 178 ms at n = 256 against
+112 ms, since each of the 16 pieces reads all the weights.
+
+With several rows the output is not batch-invariant: in a mixed step the decode rows go through
+the GEMM instead of the GEMV, which sums in a different order, and stream-K's split depends on the
+row count. 3 of the 24 sequences diverge from the whole-prompt run (1 with `LLAMA_NO_STREAM_K=1`),
+all late (after 2194 to 36,344 characters) and coherent after.
+
+With the prefix cache (16 prompts sharing a 1500-token prefix plus 200 tokens of their own, 64 new
+tokens each, 8 rows, one run each):
+
+| | whole-prompt prefill | chunk 256 |
+|---|---|---|
+| prefix cache on | 1209 tok/s, gap max 81 ms | 1315 tok/s, gap max 11 ms |
+| prefix cache off | 762 tok/s, gap max 321 ms | 729 tok/s, gap max 11 ms |
+
+With the cache, a piece reads the shared pages in place, while whole-prompt prefill copies them
+back into the staging rows first. Without it chunking costs 4% here: the prompts are short and
+arrive together, so the whole-prompt run prefills 8 of them before any decoding starts, and the
+chunked run spreads the same 27,216 tokens over 112 mixed steps (token gap median 4.8 → 8.8 ms).
+`compute-sanitizer` memcheck: 0 errors on 6 of the mixed prompts at n = 256, 4 rows.
+
 ## Known Optimization Opportunities
 
 Done:
@@ -1269,6 +1344,7 @@ Done:
 - **Paged KV cache and continuous batching** (see [Paged KV cache and continuous batching](#paged-kv-cache-and-continuous-batching)): 32-position KV pages with a page table per row; a finished sequence's row and pages go to the next prompt. 32 prompts with mixed budgets: 1005 → ~1440 tok/s against static batches, peak KV 111 pages instead of 248 reserved; same step cost, every output identical to running alone.
 - **Prefix caching** (see [Prefix caching](#prefix-caching)): full prompt pages are cached under their prefix and shared by later prompts, with reference counts and LRU eviction. 32 questions after one system prompt: 14843 → 955 prompt tokens prefilled, prefill 462 → 203 ms, 1300 → ~1480 tok/s.
 - **Quantized KV cache** (see [Quantized KV cache](#quantized-kv-cache)): INT8, FP8 and KIVI4 pages with kv-cache-lab's append and decode attention kernels, measured to 32K positions. 8 rows × 32K: 548 → 827 (INT8) and 1034 (KIVI4) tok/s, KV 8040 → 4271 and 2391 MB, perplexity +0.06% and +0.96%.
+- **Chunked prefill** (see [Chunked prefill](#chunked-prefill)): a prompt is prefilled in pieces inside the decode steps, the prefill attention reads K/V through the page table. 24 mixed prompts, 8 rows, chunk 256: longest token gap 525–560 → 13–14 ms, 815–839 → 846–876 tok/s.
 
 Not implemented yet, in the order the measurements suggest:
 
@@ -1279,7 +1355,7 @@ Not implemented yet, in the order the measurements suggest:
 
    Removing the ramp would take a persistent kernel that streams a whole layer's weights in one launch, for at most ~4%.
 
-2. **Scheduling around prefill** — In continuous batching a new prompt's prefill runs alone while the other rows wait, and pages for its whole budget are taken up front. Prefix caching matches whole pages only, so up to 31 shared tokens past the last full page are prefilled again. Chunked prefill mixed into decode steps, and growing a sequence's pages as it decodes (with preemption when the pool runs out), are the next steps. Long prompts make this worse: a 32K prefill holds up every other row, and its staging rows are sized for the longest prompt.
+2. **Scheduling around prefill** — Pages for a prompt's whole budget are taken when it is admitted; growing a sequence's pages as it decodes, with preemption when the pool runs out, is the next step. Prefix caching matches whole pages only, so up to 31 shared tokens past the last full page are prefilled again. Chunked prefill works only with the engine's FP16 cache, keeps one prompt in prefill at a time, and does not yet shrink the activation buffers, which are still sized for the longest prompt.
 
 3. **Speculative decoding** — A smaller draft model proposes tokens, and the full model verifies them in parallel. Reported to give 2–3× effective decode speedup.
 
@@ -1287,7 +1363,7 @@ Not implemented yet, in the order the measurements suggest:
 
 - Greedy decoding only (`sample_top_p` is a stub that falls back to greedy).
 - Output is not batch-invariant: stream-K's split of a prefill GEMM depends on the row count, so a prompt prefilled after a cached prefix can round differently from a full prefill and, rarely, change a greedy token (`LLAMA_NO_STREAM_K=1` restores it; see [Prefix caching](#prefix-caching)).
-- Batch mode runs up to 8 rows. A prompt's KV pages for its whole budget are reserved when it is admitted, and its prefill pauses the other rows' decoding.
+- Batch mode runs up to 8 rows. A prompt's KV pages for its whole budget are reserved when it is admitted, and without `LLAMA_CHUNK` its prefill pauses the other rows' decoding.
 - Model shape is hardcoded in `llama_config.h` for Llama 3.2 1B, with `max_seq_len` = 131072; contexts are measured to 32K.
 - `LLAMA_KV` works in batch mode only, turns prefix caching off, and only decode reads the quantized cache (prefill attention runs on FP16 staging rows).
 - Special-token strings in the prompt text (e.g. a literal `<|eot_id|>`) are tokenized as plain text; HF matches them as added tokens first.
