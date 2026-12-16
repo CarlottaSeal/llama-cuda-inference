@@ -40,6 +40,9 @@ workload the longest gap between two tokens of a sequence drops from ~540 to ~13
 throughput; see [Chunked prefill](#chunked-prefill). KV pages can also be taken as a sequence
 grows, with the newest sequence preempted and recomputed when the pool runs out: 17–27% more
 throughput on a constrained pool; see [Lazy KV pages and preemption](#lazy-kv-pages-and-preemption).
+A single sequence can decode several tokens per step with drafts looked up in its own context,
+verified in one batched step and identical to plain greedy decode: up to 4× on text that copies
+its context; see [Prompt-lookup decoding](#prompt-lookup-decoding).
 
 ## Architecture
 
@@ -222,7 +225,8 @@ llama-cuda-inference/
 │   ├── kv_matrix.ps1                   # Decode speed per KV format × context × rows
 │   ├── mixed_prompts.py                # Prompts of mixed lengths and budgets
 │   ├── chunk_matrix.ps1                # Chunked vs whole-prompt prefill: throughput and token gaps
-│   └── lazy_matrix.ps1                 # Reserved vs lazy KV pages at several pool sizes
+│   ├── lazy_matrix.ps1                 # Reserved vs lazy KV pages at several pool sizes
+│   └── lookup_bench.ps1                # Prompt-lookup vs plain decode: speed, acceptance, same text
 │
 ├── include/
 │   ├── kernels/kernels.cuh             # All kernel launch declarations
@@ -294,6 +298,7 @@ token also needs "Read contents of gated repos you can access" enabled.
 ```bash
 ./llama_inference ./models/Llama-3.2-1B "The future of AI is" 256
 ./llama_inference ./models/Llama-3.2-1B @prompts.txt 256    # continuous batching: one prompt per line, 8 rows
+LLAMA_LOOKUP=7 ./llama_inference ./models/Llama-3.2-1B "The future of AI is" 256   # prompt-lookup drafts
 ```
 
 ### Run Tests
@@ -1380,6 +1385,54 @@ counts, and a recomputed sequence's last tokens go through the prefill GEMM inst
 (the reservation runs at 192 to 96 pages differ just as often). `compute-sanitizer` memcheck: 0
 errors on the 56-page run with and without the prefix cache.
 
+### Prompt-lookup decoding
+
+One sequence decodes at ~280 tok/s and each GEMV already reads its weights as fast as a plain
+sequential read, so more tokens per second need more than one token per step. With
+`LLAMA_LOOKUP=k` (single-prompt mode) drafts come from the context itself, with no draft model:
+
+```bash
+LLAMA_LOOKUP=7 ./llama_inference ./models/Llama-3.2-1B "The future of AI is" 400
+```
+
+- **Drafts** (`decode_lookup`). Find the latest earlier occurrence of the context's last 3 tokens
+  (then 2, then 1) and take up to k of the tokens that followed it.
+- **Verify in the batched decode step.** The current token and the drafts are k + 1 rows of one
+  graph-replayed batched step: row b consumes token b at position pos + b, and every row's page
+  table is the sequence's own contiguous cache. The QKV epilogue writes all rows' K/V before
+  the attention kernel runs, so row b attends to the drafts before it. Draft b is accepted if
+  row b − 1 predicted it; the first row that disagrees gives the next token, so a step yields
+  accepted + 1 tokens. The K/V of rejected rows are overwritten by the next step.
+- **Same tokens as plain decode.** The batched step is batch-invariant (see
+  [Batched decode](#batched-decode)): a row's result does not depend on the other rows, so the
+  text is identical to plain greedy decode, checked on every run below.
+- **Draft cap.** A step costs more with more rows (2 rows the same as one, 8 rows 1.26×), so after
+  a miss the cap drops to the accepted count plus one, and returns to k after a full accept.
+  The host waits on every step (the next drafts depend on it), so steps are not pipelined.
+
+`scripts/lookup_bench.ps1`, 400 new tokens, 2 interleaved runs (same = identical to plain decode,
+all runs):
+
+| prompt | plain | k = 2 | k = 4 | k = 7 | tokens per step (k = 7) |
+|---|---|---|---|---|---|
+| code: a 60-line class to "rename a member" | 263–274 tok/s | 562–584 | 751–793 | 1097–1112 | 5.54 (79% accepted) |
+| book: a 1000-token excerpt to continue | 274 | 571–580 | 653–739 | 751–807 | 3.69 (73%) |
+| free: "The history of the Roman Empire" | 265–273 | 482–511 | 568–580 | 658–699 | 2.81 (68%) |
+
+These are the cases lookup is good at, and they are partly the base model's own failure: the
+1B base model does not rename anything, it copies the class verbatim, and greedy continuation of
+the book and of the free prompt falls into a loop that repeats a sentence, which the drafts then
+predict. Over the first 64 tokens of the book and free prompts, before the loop, only 13–17% of
+drafts are accepted (1.07–1.17 tokens per step; 64-token runs are too short to time reliably).
+Counting ("1, 2, … 10," and 1000 new tokens) gets every comma right and no number: 50% accepted,
+1.50 tokens per step, 282–284 → 407–416 tok/s.
+
+When nothing is accepted the cap stays at 1 draft: a 2-row step with the host waiting costs
+3.72–3.79 ms against 3.58–3.64 ms for a pipelined single-row step (1000 tokens, 3 runs), so the
+worst case is ~4% slower than plain decode. A fixed k = 7 gave 1158–1232 tok/s on the code
+prompt but would run every step at 8 rows, 1.26× the cost, when drafts miss. `compute-sanitizer`
+memcheck: 0 errors with k = 7.
+
 ## Known Optimization Opportunities
 
 Done:
@@ -1404,6 +1457,7 @@ Done:
 - **Quantized KV cache** (see [Quantized KV cache](#quantized-kv-cache)): INT8, FP8 and KIVI4 pages with kv-cache-lab's append and decode attention kernels, measured to 32K positions. 8 rows × 32K: 548 → 827 (INT8) and 1034 (KIVI4) tok/s, KV 8040 → 4271 and 2391 MB, perplexity +0.06% and +0.96%.
 - **Chunked prefill** (see [Chunked prefill](#chunked-prefill)): a prompt is prefilled in pieces inside the decode steps, the prefill attention reads K/V through the page table. 24 mixed prompts, 8 rows, chunk 256: longest token gap 525–560 → 13–14 ms, 815–839 → 846–876 tok/s.
 - **Lazy KV pages and preemption** (see [Lazy KV pages and preemption](#lazy-kv-pages-and-preemption)): pages taken as a sequence grows; when none is left the newest sequence is preempted and recomputed through chunked prefill. 24 decode-heavy prompts, 8 rows, 128-page pool: 770–775 → 968–980 tok/s, 2.93 → 4.02 rows per step, preempted sequences stall 1.1–1.5 s.
+- **Prompt-lookup decoding** (see [Prompt-lookup decoding](#prompt-lookup-decoding)): drafts from the context's own n-grams, verified as rows of one batched decode step, same text as plain greedy. Copying a 60-line class: 263–274 → 1097–1112 tok/s at k = 7; ~4% slower at worst when no draft is right.
 
 Not implemented yet, in the order the measurements suggest:
 
@@ -1416,7 +1470,7 @@ Not implemented yet, in the order the measurements suggest:
 
 2. **Scheduling around prefill** — Preemption recomputes; swapping a preempted sequence's pages to host memory would avoid the 5576–8000 recomputed tokens at the price of PCIe copies, and the victim is simply the newest sequence. Lazy pages need chunked prefill. Prefix caching matches whole pages only, so up to 31 shared tokens past the last full page are prefilled again. Chunked prefill works only with the engine's FP16 cache, keeps one prompt in prefill at a time, and does not yet shrink the activation buffers, which are still sized for the longest prompt.
 
-3. **Speculative decoding** — A smaller draft model proposes tokens, and the full model verifies them in parallel. Reported to give 2–3× effective decode speedup.
+3. **Speculative decoding with a draft model** — Prompt-lookup drafts only help when the output repeats its context (13–17% accepted on fresh text). A draft model would propose tokens for any text, but Llama 3.2 1B is already the smallest of its family, so it would need a smaller model with the same tokenizer or self-drafting (e.g. early-exit layers). Verification would reuse the batched step.
 
 ## Limitations
 
