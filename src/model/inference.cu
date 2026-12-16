@@ -245,6 +245,9 @@ bool LlamaInference::init(int max_seq_len, int max_batch, int kv_pages) {
     alloc_i(&buf_.d_pos, max_batch_, "d_pos");
     alloc_i(&buf_.d_argmax, max_batch_, "d_argmax");
     alloc_i(&buf_.d_tok, max_batch_, "d_tok");
+    alloc_i(&buf_.d_rseq, max_batch_, "d_rseq");
+    alloc_i(&buf_.d_samp_pos, max_batch_, "d_samp_pos");
+    CUDA_CHECK(cudaMemset(buf_.d_rseq, 0, max_batch_ * sizeof(int)));
     alloc_i(&buf_.d_pages, (size_t)max_batch_ * page_stride_, "d_pages");
     CUDA_CHECK(cudaMalloc(&buf_.d_argmax_partial, (size_t)max_batch_ * ARGMAX_BLOCKS * sizeof(unsigned long long)));
     CUDA_CHECK(cudaMalloc(&buf_.d_argmax_count, max_batch_ * sizeof(unsigned)));
@@ -329,6 +332,8 @@ void LlamaInference::cleanup() {
     free_ptr(buf_.d_pos);
     free_ptr(buf_.d_argmax);
     free_ptr(buf_.d_tok);
+    free_ptr(buf_.d_rseq);
+    free_ptr(buf_.d_samp_pos);
     free_ptr(buf_.d_pages);
     free_ptr(buf_.kv_stage_k);
     free_ptr(buf_.kv_stage_v);
@@ -607,17 +612,36 @@ void LlamaInference::forward_impl(const LlamaWeights& weights, int seq_len, int 
 }
 
 // ============================================================
-//  Greedy sampling: argmax over logits
+//  Next token: argmax over logits, or launch_sample when sampling
 // ============================================================
 
 void LlamaInference::launch_argmax(int* result, int* token_ids, int* d_pos, int max_seq, int nb, int* next) {
+    if (temperature_ > 0.0f) {
+        launch_sample(buf_.logits_half, LlamaConfig::vocab_size, nb, result, token_ids, d_pos, max_seq, next,
+                      buf_.d_rseq, buf_.d_samp_pos, temperature_, top_p_, seed_);
+        return;
+    }
     argmax_kernel<<<dim3(ARGMAX_BLOCKS, nb), ARGMAX_THREADS>>>(buf_.logits_half, LlamaConfig::vocab_size,
                                                                buf_.d_argmax_partial, buf_.d_argmax_count,
                                                                result, token_ids, d_pos, max_seq, next);
 }
 
-int LlamaInference::sample_greedy(int seq_len) {
-    (void)seq_len;
+void LlamaInference::set_sampling(float temperature, float top_p, unsigned long long seed) {
+    temperature_ = temperature, top_p_ = top_p, seed_ = seed;
+    // Captured steps hold the old arguments: capture again on next use
+    graph_weights_ = nullptr;
+    for (auto& w : batch_weights_) w = nullptr;
+}
+
+void LlamaInference::set_rows_seq(const int* seq, int nb) {
+    CUDA_CHECK(cudaMemcpy(buf_.d_rseq, seq, nb * sizeof(int), cudaMemcpyHostToDevice));
+}
+
+int LlamaInference::sample_next(int pos, int seq) {
+    if (temperature_ > 0.0f) {
+        CUDA_CHECK(cudaMemcpy(buf_.d_samp_pos, &pos, sizeof(int), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(buf_.d_rseq, &seq, sizeof(int), cudaMemcpyHostToDevice));
+    }
     launch_argmax(buf_.d_argmax, nullptr, nullptr, 0);
     int result;
     CUDA_CHECK(cudaMemcpy(&result, buf_.d_argmax, sizeof(int), cudaMemcpyDeviceToHost));
@@ -898,6 +922,8 @@ LlamaInference::LookupStats LlamaInference::decode_lookup(const LlamaWeights& we
     std::vector<int> h_pages((size_t)(k + 1) * page_stride_);
     for (size_t i = 0; i < h_pages.size(); i++) h_pages[i] = (int)(i % page_stride_);
     CUDA_CHECK(cudaMemcpy(buf_.d_pages, h_pages.data(), h_pages.size() * sizeof(int), cudaMemcpyHostToDevice));
+    // One sequence (id 0): row b draws the token at pos + b + 1, as plain decode would
+    CUDA_CHECK(cudaMemset(buf_.d_rseq, 0, (k + 1) * sizeof(int)));
 
     LookupStats st;
     std::vector<int> tok(k + 1), pos(k + 1);
@@ -1108,7 +1134,7 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
                 CUDA_CHECK(cudaMemcpy(buf_.d_slot + rows.size(), &r.slot, sizeof(int), cudaMemcpyHostToDevice));
             set_tokens(p.data(), len, 0);
             forward_impl(weights, len - reused, reused, nullptr, 1, d_row);
-            r.tok = sample_greedy(1);
+            r.tok = sample_next(len, r.seq);
             pool.publish(p, r.pages, len / KV_PAGE);
             st.prefill_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
 
@@ -1223,7 +1249,7 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
     };
     auto pool_row = [](const Row& r, int pos) { return r.pages[pos / KV_PAGE] * KV_PAGE + pos % KV_PAGE; };
 
-    std::vector<int> h_pos, h_tok, h_pages, h_slot, h_prow, h_out, h_seq;
+    std::vector<int> h_pos, h_tok, h_pages, h_slot, h_prow, h_out, h_seq, h_rs, h_sp;
     for (;;) {
         if (chunked) start_prefill();
         else         admit();
@@ -1279,6 +1305,16 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
                 CUDA_CHECK(cudaMemcpy(buf_.d_mix_seq, h_seq.data(), T * sizeof(int), cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemcpy(buf_.d_slot, h_slot.data(), np * sizeof(int), cudaMemcpyHostToDevice));
             }
+            if (temperature_ > 0.0f) {
+                // The rows that get logits: the decode rows, then the prompts this step finishes
+                h_rs.clear(); h_sp.clear();
+                for (int b = 0; b < nb; b++) h_rs.push_back(rows[b].seq), h_sp.push_back(rows[b].pos + 1);
+                for (int f : fin) h_rs.push_back(pfs[f].r.seq), h_sp.push_back((int)pfs[f].r.toks.size());
+                if (!h_rs.empty()) {
+                    set_rows_seq(h_rs.data(), (int)h_rs.size());
+                    CUDA_CHECK(cudaMemcpy(buf_.d_samp_pos, h_sp.data(), h_sp.size() * sizeof(int), cudaMemcpyHostToDevice));
+                }
+            }
             mixed_step(weights, nb, T, pieces);
             const int nl = nb + (int)fin.size();
             h_out.assign(nl, 0);
@@ -1332,6 +1368,11 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
         CUDA_CHECK(cudaMemcpy(buf_.d_tok, h_tok.data(), nb * sizeof(int), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(buf_.d_pages, h_pages.data(), h_pages.size() * sizeof(int), cudaMemcpyHostToDevice));
         if (kv_quant_) CUDA_CHECK(cudaMemcpy(buf_.d_slot, h_slot.data(), nb * sizeof(int), cudaMemcpyHostToDevice));
+        if (temperature_ > 0.0f) {
+            h_rs.assign(nb, 0);
+            for (int b = 0; b < nb; b++) h_rs[b] = rows[b].seq;
+            set_rows_seq(h_rs.data(), nb);
+        }
 
         // Two deep, as in decode_greedy: the next step is enqueued before the previous
         // one's tokens are waited for. Stop enqueuing when a row ends; the steps already
@@ -1479,12 +1520,5 @@ std::vector<double> LlamaInference::score_batch(const LlamaWeights& weights,
     return nll;
 }
 
-// ============================================================
-//  Top-p sampling (placeholder — greedy first)
-// ============================================================
 
-int LlamaInference::sample_top_p(int seq_len, float temperature, float top_p) {
-    // TODO: implement proper top-p sampling
-    // For now, just use greedy
-    return sample_greedy(seq_len);
-}
+

@@ -122,3 +122,13 @@ void launch_flash_decode(half* out, const half* Q, const half* K, const half* V,
 // host-kv_len launch. nb sequences: sequence b reads Q/writes out at b·q_dim, kv_len =
 // d_pos[b] + 1, and with pages set K/V are the paged pools read through page table row b.
 void launch_flash_decode_dev(half* out, const half* Q, const half* K, const half* V, const int* d_pos, int max_kv_len, int num_q_heads, int num_kv_heads, int head_dim, float scale, int nb = 1, const int* pages = nullptr, int page_stride = 0);
+
+// Draws the next token of each of nb rows of logits [nb, n] (FP16): softmax(logits /
+// temperature) cut to the smallest top set with mass >= top_p (ties at the cut are kept),
+// with a random number that depends only on (seed, seq[b], the drawn token's position). The
+// position is d_pos[b] + 1 when d_pos is set (then, as the argmax kernel, token_ids[p + 1] and
+// next[b] get the token and d_pos[b] advances), otherwise out_pos[b] and result[b] gets it.
+// seq may be null (all rows sequence 0).
+void launch_sample(const half* logits, int n, int nb, int* result, int* token_ids, int* d_pos, int max_seq,
+                   int* next, const int* seq, const int* out_pos, float temperature, float top_p,
+                   unsigned long long seed);

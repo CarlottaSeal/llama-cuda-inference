@@ -81,6 +81,8 @@ struct InferenceBuffers {
     int* d_pos;         // [max_batch] position of the token the next decode step consumes
     int* d_argmax;      // [max_batch] sample_greedy result
     int* d_tok;         // [max_batch] batched decode: each row's current token
+    int* d_rseq;        // [max_batch] sampling: sequence id of each row
+    int* d_samp_pos;    // [max_batch] sampling: position of the token drawn (calls without d_pos)
     unsigned long long* d_argmax_partial;  // [max_batch, ARGMAX_BLOCKS] per-block argmax keys
     unsigned* d_argmax_count;              // [max_batch] blocks done; the last one resets it
 };
@@ -100,11 +102,16 @@ public:
     // start_pos: position offset (0 for prefill, past_len for decode)
     void forward(const LlamaWeights& weights, int seq_len, int start_pos);
 
-    // Greedy sampling: argmax of logits for last token
-    int sample_greedy(int seq_len);
+    // The next token from the last logits row: argmax, or with sampling on, drawn for the
+    // token at position pos of sequence seq (the draw depends only on seed, seq and pos)
+    int sample_next(int pos, int seq = 0);
 
-    // Top-p (nucleus) sampling
-    int sample_top_p(int seq_len, float temperature = 0.8f, float top_p = 0.9f);
+    // Sampling for every next token, here and in generate_batch / decode_lookup: temperature
+    // 0 is greedy (argmax); otherwise softmax(logits / temperature) cut to the smallest top
+    // set with mass >= top_p. Captured decode steps are captured again on next use.
+    void set_sampling(float temperature, float top_p, unsigned long long seed);
+    // Sequence id of each batched row, for the draws (default 0)
+    void set_rows_seq(const int* seq, int nb);
 
     // Copy token IDs to GPU
     void set_tokens(const int* ids, int count, int offset = 0);
@@ -212,6 +219,8 @@ private:
     int kv_len_ = 0;
     int chunk_ = 0;
     bool lazy_pages_ = false;
+    float temperature_ = 0.0f, top_p_ = 1.0f;
+    unsigned long long seed_ = 0;
     bool kv_quant_ = false;
     KvType kv_type_ = KvType::FP16;
     size_t kv_cache_bytes_ = 0;
@@ -274,7 +283,7 @@ int LlamaInference::decode_greedy(const LlamaWeights& weights, int first_token, 
         for (int k = 0; k < max_steps; k++) {
             set_tokens(&token, 1, pos + k);
             forward(weights, 1, pos + k);
-            token = sample_greedy(1);
+            token = sample_next(pos + k + 1);
             if (k + 1 < max_steps && !on_token(token)) return k + 1;
         }
         return max_steps;

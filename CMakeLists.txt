@@ -52,6 +52,8 @@ set(KERNEL_SOURCES
     src/kernels/attention.cu
     # Quantized KV cache (kv-cache-lab)
     src/kernels/kv_quant.cu
+    # Sampling
+    src/kernels/sample.cu
 )
 
 add_library(llama_kernels STATIC ${KERNEL_SOURCES})

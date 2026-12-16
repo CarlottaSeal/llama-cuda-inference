@@ -46,6 +46,7 @@ static void print_config() {
 
 static int run_batch(const std::string& model_dir, const std::string& path, int max_new_tokens,
                      int rows, int kv_pages);
+static void set_sampling_from_env(LlamaInference& engine);
 
 int main(int argc, char** argv) {
     // ---- Parse arguments ----
@@ -129,6 +130,7 @@ int main(int argc, char** argv) {
     const char* lng = getenv("LLAMA_LOOKUP_NGRAM");
     const int ngram = lng ? std::max(1, atoi(lng)) : 3;
     engine.init(total_len, lookup + 1, cdiv(total_len, KV_PAGE));
+    set_sampling_from_env(engine);
     engine.set_use_flash(true);
     engine.set_use_wmma(true);
     // LLAMA_NO_GRAPH=1 launches every decode kernel individually (for A/B runs and profiling)
@@ -186,7 +188,7 @@ int main(int argc, char** argv) {
     // The first token comes from the prefill logits; each decode forward then
     // produces the next one (max_new_tokens forwards in total, as before)
     LlamaInference::LookupStats ls;
-    if (max_new_tokens > 0 && emit(engine.sample_greedy(1))) {
+    if (max_new_tokens > 0 && emit(engine.sample_next(prompt_len))) {
         if (lookup) {
             std::vector<int> ctx = prompt_tokens;
             ctx.push_back(generated.back());
@@ -239,6 +241,18 @@ int main(int argc, char** argv) {
 //  LLAMA_SCORE=n scores instead of generating: each line's last n tokens
 //  are fed by decode steps and their perplexity is printed.
 // ============================================================
+// LLAMA_TEMP=t (default 0 = greedy), LLAMA_TOP_P=p (default 1), LLAMA_SEED=s (default 0)
+static void set_sampling_from_env(LlamaInference& engine) {
+    const char* t = getenv("LLAMA_TEMP");
+    const char* p = getenv("LLAMA_TOP_P");
+    const char* s = getenv("LLAMA_SEED");
+    const float temp = t ? (float)atof(t) : 0.0f;
+    if (temp <= 0.0f) return;
+    const float top_p = p ? (float)atof(p) : 1.0f;
+    engine.set_sampling(temp, top_p, s ? strtoull(s, nullptr, 10) : 0);
+    printf("Sampling: temperature %.2f, top-p %.2f, seed %s\n", temp, top_p, s ? s : "0");
+}
+
 static int run_batch(const std::string& model_dir, const std::string& path, int max_new_tokens,
                      int rows, int kv_pages) {
     std::vector<std::string> prompts;
@@ -309,6 +323,7 @@ static int run_batch(const std::string& model_dir, const std::string& path, int 
         else { fprintf(stderr, "LLAMA_KV must be fp16, int8, fp8 or kivi4\n"); return 1; }
     }
     if (!engine.init(longest + max_new_tokens, rows, kv_pages)) return 1;
+    set_sampling_from_env(engine);
     if (const char* sc = getenv("LLAMA_SCORE")) {
         const int n_score = atoi(sc);
         auto t0 = std::chrono::high_resolution_clock::now();

@@ -1,6 +1,7 @@
 #include "kernels/kernels.cuh"
 #include "kernels/kv_quant.cuh"
 #include "utils/cuda_utils.cuh"
+#include <algorithm>
 #include <cstdio>
 #include <cmath>
 #include <cstring>
@@ -2043,6 +2044,94 @@ bool test_dequant_kv() {
     return true;
 }
 
+// Sampling: many draws of one row (a different position each) against the CPU
+// truncated softmax; a tiny top_p must give the argmax; seq and d_pos mode.
+bool test_sample() {
+    printf("[TEST] Sampling (temperature, top-p)\n");
+    const int N = 1000, ROWS = 40000;
+    const float T = 0.7f, P = 0.8f;
+    std::vector<float> lf(N);
+    unsigned r = 12345;
+    for (int i = 0; i < N; i++) { r = r * 1664525u + 1013904223u; lf[i] = ((r >> 8) / 16777216.0f) * 8.0f - 4.0f; }
+    std::vector<half> lh = to_half(lf);
+    std::vector<float> sv(N);
+    for (int i = 0; i < N; i++) sv[i] = __half2float(lh[i]) / T;
+    std::vector<int> ord(N);
+    for (int i = 0; i < N; i++) ord[i] = i;
+    std::sort(ord.begin(), ord.end(), [&](int a, int b) { return sv[a] > sv[b]; });
+    double total = 0; for (int i = 0; i < N; i++) total += exp(sv[i] - sv[ord[0]]);
+    double acc = 0; float thr = 0;
+    for (int k = 0; k < N; k++) { acc += exp(sv[ord[k]] - sv[ord[0]]); if (acc >= P * total) { thr = sv[ord[k]]; break; } }
+    double kept = 0; for (int i = 0; i < N; i++) if (sv[i] >= thr) kept += exp(sv[i] - sv[ord[0]]);
+
+    std::vector<half> big((size_t)ROWS * N);
+    for (int b = 0; b < ROWS; b++) memcpy(&big[(size_t)b * N], lh.data(), N * sizeof(half));
+    std::vector<int> pos(ROWS);
+    for (int b = 0; b < ROWS; b++) pos[b] = b;
+    half* d_l; int *d_res, *d_pos;
+    CUDA_CHECK(cudaMalloc(&d_l, big.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_res, ROWS * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_pos, ROWS * sizeof(int)));
+    CUDA_CHECK(cudaMemcpy(d_l, big.data(), big.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_pos, pos.data(), ROWS * sizeof(int), cudaMemcpyHostToDevice));
+
+    std::vector<int> res(ROWS), res2(ROWS);
+    launch_sample(d_l, N, ROWS, d_res, nullptr, nullptr, 0, nullptr, nullptr, d_pos, T, P, 7);
+    CUDA_CHECK(cudaMemcpy(res.data(), d_res, ROWS * sizeof(int), cudaMemcpyDeviceToHost));
+    launch_sample(d_l, N, ROWS, d_res, nullptr, nullptr, 0, nullptr, nullptr, d_pos, T, P, 7);
+    CUDA_CHECK(cudaMemcpy(res2.data(), d_res, ROWS * sizeof(int), cudaMemcpyDeviceToHost));
+    TEST_ASSERT(res == res2, "same seed, same draws");
+
+    std::vector<int> cnt(N, 0);
+    for (int b = 0; b < ROWS; b++) {
+        TEST_ASSERT(res[b] >= 0 && res[b] < N, "token in range");
+        TEST_ASSERT(sv[res[b]] >= thr - 1e-3f, "token outside the top-p set");
+        cnt[res[b]]++;
+    }
+    double worst = 0, tv = 0;
+    for (int i = 0; i < N; i++) {
+        const double p = sv[i] >= thr ? exp(sv[i] - sv[ord[0]]) / kept : 0.0, f = (double)cnt[i] / ROWS;
+        tv += fabs(f - p);
+        worst = std::max(worst, fabs(f - p) / (sqrt(p * (1 - p) / ROWS) + 1e-4));
+    }
+    printf("  top-p set %d tokens, total variation %.4f, worst |f-p| %.2f sigma\n",
+           (int)std::count_if(sv.begin(), sv.end(), [&](float x) { return x >= thr; }), 0.5 * tv, worst);
+    TEST_ASSERT(worst < 5.0, "frequencies off the truncated softmax");
+
+    launch_sample(d_l, N, 64, d_res, nullptr, nullptr, 0, nullptr, nullptr, d_pos, T, 1e-6f, 7);
+    CUDA_CHECK(cudaMemcpy(res.data(), d_res, 64 * sizeof(int), cudaMemcpyDeviceToHost));
+    for (int b = 0; b < 64; b++) TEST_ASSERT(res[b] == ord[0], "tiny top_p is the argmax");
+
+    // d_pos mode: row b draws position d_pos[b] + 1 of sequence seq[b]; the same
+    // (seq, position) in result mode must give the same token
+    const int B = 8, MS = 64;
+    std::vector<int> hseq(B), hdp(B), hop(B);
+    for (int b = 0; b < B; b++) { hseq[b] = 3 * b + 1; hdp[b] = 5 + b; hop[b] = hdp[b] + 1; }
+    int *d_seq, *d_dp, *d_op, *d_ids, *d_next;
+    CUDA_CHECK(cudaMalloc(&d_seq, B * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_dp, B * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_op, B * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_ids, B * MS * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_next, B * sizeof(int)));
+    CUDA_CHECK(cudaMemcpy(d_seq, hseq.data(), B * sizeof(int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_dp, hdp.data(), B * sizeof(int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_op, hop.data(), B * sizeof(int), cudaMemcpyHostToDevice));
+    launch_sample(d_l, N, B, d_res, nullptr, nullptr, 0, nullptr, d_seq, d_op, T, P, 9);
+    launch_sample(d_l, N, B, nullptr, nullptr, d_dp, MS, d_next, d_seq, nullptr, T, P, 9);
+    std::vector<int> a(B), nx(B), dp2(B);
+    CUDA_CHECK(cudaMemcpy(a.data(), d_res, B * sizeof(int), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(nx.data(), d_next, B * sizeof(int), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(dp2.data(), d_dp, B * sizeof(int), cudaMemcpyDeviceToHost));
+    for (int b = 0; b < B; b++) {
+        TEST_ASSERT(a[b] == nx[b], "d_pos mode draws the same token");
+        TEST_ASSERT(dp2[b] == hdp[b] + 1, "d_pos advances");
+    }
+    cudaFree(d_seq); cudaFree(d_dp); cudaFree(d_op); cudaFree(d_ids); cudaFree(d_next);
+    cudaFree(d_l); cudaFree(d_res); cudaFree(d_pos);
+    printf("  PASSED\n");
+    return true;
+}
+
 int main() {
     printf("=== Kernel Unit Tests ===\n\n");
 
@@ -2091,6 +2180,7 @@ int main() {
     // Batched decode
     run(test_batched_decode,  "Batched decode");
     run(test_dequant_kv,      "Quantized KV dequant");
+    run(test_sample,          "Sampling");
 
     printf("\n=== Results: %d passed, %d failed ===\n", passed, failed);
     return (failed > 0) ? 1 : 0;
