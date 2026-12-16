@@ -1,5 +1,5 @@
 // Quantized paged KV cache and its decode attention, from kv-cache-lab
-// (github.com/CarlottaSeal/kv-cache-lab, include/attn.cuh), unchanged.
+// (github.com/CarlottaSeal/kv-cache-lab, include/attn.cuh), unchanged, plus dequant_kv at the end.
 
 #pragma once
 
@@ -62,3 +62,8 @@ int decode_attn_splits(int batch, int kv_heads, int max_len);
 // KIVI4 also needs each sequence's tokens in one call to be contiguous and in position order
 // (a prefill chunk or one decode token), with every earlier position appended before.
 void append_kv(const PagedKV& kv, const half* k_new, const half* v_new, const int* seq, const int* pos, int n);
+
+// Engine addition: positions [0, n) of page table row `row`, dequantized to FP16 rows
+// [n, kv_heads, head_dim] in k_out / v_out. appended is how many positions the row has had
+// appended (KIVI4: K of positions past its last full page is read from the residual).
+void dequant_kv(half* k_out, half* v_out, const PagedKV& kv, int row, int n, int appended);

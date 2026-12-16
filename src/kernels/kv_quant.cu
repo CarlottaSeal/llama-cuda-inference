@@ -970,3 +970,61 @@ void append_kv(const PagedKV& kv, const half* k_new, const half* v_new, const in
     if (kv.head_dim == 64) append_kernel<64><<<blocks, THREADS>>>(kv, k_new, v_new, seq, pos, n);
     else append_kernel<128><<<blocks, THREADS>>>(kv, k_new, v_new, seq, pos, n);
 }
+
+// ============================================================
+//  Engine addition (not in kv-cache-lab): dequantize a sequence's positions back to FP16
+//  rows, so the engine's prefill attention can read the cache of a cached prefix or of the
+//  earlier pieces of a chunked prompt
+// ============================================================
+
+namespace {
+
+// One block per position, thread (x, h) dequantizes dims 2x, 2x + 1 of head h for K and V
+template <int D>
+__global__ void dequant_kernel(half* __restrict__ k_out, half* __restrict__ v_out, PagedKV kv, int row,
+                               int appended) {
+    const int p = blockIdx.x, h = threadIdx.y, d = 2 * threadIdx.x;
+    const size_t prow = ((size_t)kv.pages[row * kv.page_stride + p / PAGE] * kv.kv_heads + h) * PAGE + p % PAGE;
+    const size_t out = ((size_t)p * kv.kv_heads + h) * D + d;
+    float k0, k1, v0, v1;
+    if (kv.type == KvType::KIVI4) {
+        if ((p / PAGE + 1) * PAGE <= appended) {
+            const half* sm = static_cast<const half*>(kv.k_scale) + prow / PAGE * 2 * D;
+            const unsigned b = static_cast<const unsigned char*>(kv.k)[prow * D / 2 + d / 2];
+            k0 = (float)(b & 15) * __half2float(sm[d]) + __half2float(sm[D + d]);
+            k1 = (float)(b >> 4) * __half2float(sm[d + 1]) + __half2float(sm[D + d + 1]);
+        } else {   // the last, partial page: FP16 in the sequence's residual slot
+            const int slot = kv.res_slot ? kv.res_slot[row] : row;
+            const half* r = kv.k_res + (((size_t)slot * kv.kv_heads + h) * PAGE + p % PAGE) * D + d;
+            k0 = __half2float(r[0]), k1 = __half2float(r[1]);
+        }
+        const half2 sm = static_cast<const half2*>(kv.v_scale)[prow];
+        const unsigned b = static_cast<const unsigned char*>(kv.v)[prow * D / 2 + d / 2];
+        v0 = (float)(b & 15) * __low2float(sm) + __high2float(sm);
+        v1 = (float)(b >> 4) * __low2float(sm) + __high2float(sm);
+    } else if (kv.type == KvType::FP16) {
+        const float2 k = __half22float2(*reinterpret_cast<const half2*>(static_cast<const half*>(kv.k) + prow * D + d));
+        const float2 v = __half22float2(*reinterpret_cast<const half2*>(static_cast<const half*>(kv.v) + prow * D + d));
+        k0 = k.x, k1 = k.y, v0 = v.x, v1 = v.y;
+    } else {
+        const unsigned short kb = *reinterpret_cast<const unsigned short*>(static_cast<const char*>(kv.k) + prow * D + d);
+        const unsigned short vb = *reinterpret_cast<const unsigned short*>(static_cast<const char*>(kv.v) + prow * D + d);
+        float kf[4], vf[4];
+        if (kv.type == KvType::INT8) I8::cvt(kb, kf), I8::cvt(vb, vf);
+        else                         F8::cvt(kb, kf), F8::cvt(vb, vf);
+        const float ks = static_cast<const float*>(kv.k_scale)[prow], vs = static_cast<const float*>(kv.v_scale)[prow];
+        k0 = kf[0] * ks, k1 = kf[1] * ks, v0 = vf[0] * vs, v1 = vf[1] * vs;
+    }
+    *reinterpret_cast<half2*>(k_out + out) = __floats2half2_rn(k0, k1);
+    *reinterpret_cast<half2*>(v_out + out) = __floats2half2_rn(v0, v1);
+}
+
+}  // namespace
+
+void dequant_kv(half* k_out, half* v_out, const PagedKV& kv, int row, int n, int appended) {
+    check_dim(kv.head_dim);
+    if (n <= 0) return;
+    const dim3 block(kv.head_dim / 2, kv.kv_heads);
+    if (kv.head_dim == 64) dequant_kernel<64><<<n, block>>>(k_out, v_out, kv, row, appended);
+    else dequant_kernel<128><<<n, block>>>(k_out, v_out, kv, row, appended);
+}

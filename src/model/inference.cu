@@ -290,13 +290,19 @@ bool LlamaInference::init(int max_seq_len, int max_batch, int kv_pages) {
         for (int i = 0; i < max_seq_; i++) iota[i] = i;
         CUDA_CHECK(cudaMemcpy(buf_.d_iota, iota.data(), max_seq_ * sizeof(int), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemset(buf_.d_zero, 0, max_seq_ * sizeof(int)));
-        decode_attn_reserve(max_batch_, C::num_kv_heads, C::gqa_ratio, max_seq_);
+        // The split count depends on the row count, so fewer rows can need more partials
+        for (int b = 1; b <= max_batch_; b++) decode_attn_reserve(b, C::num_kv_heads, C::gqa_ratio, max_seq_);
     }
     if (!kv_quant_) kv_cache_bytes_ = total - before;
     alloc_i(&buf_.d_mix_tok, rows, "d_mix_tok");
     alloc_i(&buf_.d_mix_pos, rows, "d_mix_pos");
     alloc_i(&buf_.d_mix_prow, rows, "d_mix_prow");
     alloc_i(&buf_.d_mix_out, max_batch_, "d_mix_out");
+    alloc_i(&buf_.d_mix_seq, rows, "d_mix_seq");
+    if (kv_quant_) {
+        alloc(&buf_.kv_mix_k, rows * C::kv_dim, "kv_mix_k");
+        alloc(&buf_.kv_mix_v, rows * C::kv_dim, "kv_mix_v");
+    }
     alloc(&buf_.kv_stage_k, (size_t)max_seq_ * C::kv_dim, "kv_stage_k");
     alloc(&buf_.kv_stage_v, (size_t)max_seq_ * C::kv_dim, "kv_stage_v");
 
@@ -356,6 +362,9 @@ void LlamaInference::cleanup() {
     free_ptr(buf_.d_mix_pos);
     free_ptr(buf_.d_mix_prow);
     free_ptr(buf_.d_mix_out);
+    free_ptr(buf_.d_mix_seq);
+    free_ptr(buf_.kv_mix_k);
+    free_ptr(buf_.kv_mix_v);
 }
 
 // ============================================================
@@ -410,8 +419,8 @@ void LlamaInference::forward_impl(const LlamaWeights& weights, int seq_len, int 
 
     // Quantized cache: decode reads and appends through layer l's pools with this page table;
     // a prefill appends its staging rows (pages is the sequence's own row, so its slot is too)
-    if (kv_quant_ && (!pages || (paged_prefill && start_pos > 0))) {
-        fprintf(stderr, "forward: the quantized KV cache needs generate_batch without prefix caching\n");
+    if (kv_quant_ && !pages) {
+        fprintf(stderr, "forward: the quantized KV cache needs generate_batch\n");
         exit(1);
     }
     auto kvq = [&](int l) {
@@ -450,7 +459,9 @@ void LlamaInference::forward_impl(const LlamaWeights& weights, int seq_len, int 
     // ---- Step 2: Transformer layers ----
     for (int l = 0; l < C::num_layers; l++) {
         const auto& layer = weights.layers[l];
-        if (paged_prefill && start_pos > 0 && !kv_quant_)
+        if (paged_prefill && start_pos > 0 && kv_quant_)
+            dequant_kv(buf_.kv_stage_k, buf_.kv_stage_v, kvq(l), 0, start_pos, start_pos);
+        else if (paged_prefill && start_pos > 0)
             launch_kv_page_copy(buf_.kv_cache_k[l], buf_.kv_cache_v[l], buf_.kv_stage_k, buf_.kv_stage_v,
                                 pages, 0, start_pos, C::kv_dim, false);
 
@@ -526,7 +537,8 @@ void LlamaInference::forward_impl(const LlamaWeights& weights, int seq_len, int 
         }
 
         if (paged_prefill && kv_quant_)
-            append_kv(kvq(l), buf_.kv_stage_k, buf_.kv_stage_v, buf_.d_zero, buf_.d_iota, seq_len);
+            append_kv(kvq(l), buf_.kv_stage_k + (size_t)start_pos * C::kv_dim,
+                      buf_.kv_stage_v + (size_t)start_pos * C::kv_dim, buf_.d_zero, buf_.d_iota + start_pos, seq_len);
         else if (paged_prefill)
             launch_kv_page_copy(buf_.kv_cache_k[l], buf_.kv_cache_v[l], buf_.kv_stage_k, buf_.kv_stage_v,
                                 pages, start_pos, kv_len, C::kv_dim, true);
@@ -947,20 +959,47 @@ void LlamaInference::mixed_step(const LlamaWeights& weights, int nb, int rows, c
         return rows > 1 && use_wmma_ && gemm_mma_supported(Cp, A, B, rows, N, K);
     };
     launch_embedding(buf_.hidden, weights.embedding, buf_.d_mix_tok, rows, C::hidden_size);
+    if (kv_quant_ && nb > 0) kv_lens_kernel<<<1, 32>>>(buf_.d_lens, buf_.d_pos, nb);
     for (int l = 0; l < C::num_layers; l++) {
         const auto& layer = weights.layers[l];
         launch_rmsnorm(buf_.hidden2, buf_.hidden, layer.attn_norm, rows, C::hidden_size, C::rms_norm_eps);
         gemm(buf_.qkv, buf_.hidden2, layer.qkv_proj, rows, C::qkv_dim, C::hidden_size);
-        mix_qkv_rope_kernel<<<rows, 256>>>(buf_.q, buf_.kv_cache_k[l], buf_.kv_cache_v[l], buf_.qkv,
-                                          buf_.d_mix_pos, buf_.d_mix_prow, C::rope_theta, rs);
-        if (nb > 0)
-            launch_flash_decode_dev(buf_.attn_out, buf_.q, buf_.kv_cache_k[l], buf_.kv_cache_v[l], buf_.d_pos,
-                                    max_seq_, C::num_q_heads, C::num_kv_heads, C::head_dim, scale, nb,
-                                    buf_.d_pages, page_stride_);
-        for (const MixPiece& pc : pieces)
-            launch_flash_prefill(buf_.attn_out + (size_t)pc.row * C::q_dim, buf_.q + (size_t)pc.row * C::q_dim,
-                                 buf_.kv_cache_k[l], buf_.kv_cache_v[l], pc.rows, pc.kv_end,
-                                 C::num_q_heads, C::num_kv_heads, C::head_dim, scale, pc.pages);
+        if (kv_quant_) {
+            // Quantized cache: the rows' new K/V go to kv_mix in row order and are appended to
+            // their pages. The decode rows attend through the quantized pages; each piece gets
+            // its prompt's earlier positions dequantized into the staging rows, followed by its
+            // own new rows in FP16 (as a whole-prompt prefill sees them), and the prefill
+            // attention reads those.
+            mix_qkv_rope_kernel<<<rows, 256>>>(buf_.q, buf_.kv_mix_k, buf_.kv_mix_v, buf_.qkv,
+                                              buf_.d_mix_pos, buf_.d_iota, C::rope_theta, rs);
+            PagedKV kv = buf_.kvq[l];
+            kv.pages = buf_.d_pages, kv.page_stride = page_stride_, kv.lens = buf_.d_lens, kv.res_slot = buf_.d_slot;
+            append_kv(kv, buf_.kv_mix_k, buf_.kv_mix_v, buf_.d_mix_seq, buf_.d_mix_pos, rows);
+            if (nb > 0) decode_attn(buf_.attn_out, buf_.q, kv, nb, max_seq_, scale, true);
+            for (const MixPiece& pc : pieces) {
+                const int row = (int)((pc.pages - buf_.d_pages) / page_stride_), done = pc.kv_end - pc.rows;
+                dequant_kv(buf_.kv_stage_k, buf_.kv_stage_v, kv, row, done, pc.kv_end);
+                const size_t n = (size_t)pc.rows * C::kv_dim * sizeof(half);
+                CUDA_CHECK(cudaMemcpyAsync(buf_.kv_stage_k + (size_t)done * C::kv_dim, buf_.kv_mix_k + (size_t)pc.row * C::kv_dim,
+                                           n, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+                CUDA_CHECK(cudaMemcpyAsync(buf_.kv_stage_v + (size_t)done * C::kv_dim, buf_.kv_mix_v + (size_t)pc.row * C::kv_dim,
+                                           n, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+                launch_flash_prefill(buf_.attn_out + (size_t)pc.row * C::q_dim, buf_.q + (size_t)pc.row * C::q_dim,
+                                     buf_.kv_stage_k, buf_.kv_stage_v, pc.rows, pc.kv_end,
+                                     C::num_q_heads, C::num_kv_heads, C::head_dim, scale);
+            }
+        } else {
+            mix_qkv_rope_kernel<<<rows, 256>>>(buf_.q, buf_.kv_cache_k[l], buf_.kv_cache_v[l], buf_.qkv,
+                                              buf_.d_mix_pos, buf_.d_mix_prow, C::rope_theta, rs);
+            if (nb > 0)
+                launch_flash_decode_dev(buf_.attn_out, buf_.q, buf_.kv_cache_k[l], buf_.kv_cache_v[l], buf_.d_pos,
+                                        max_seq_, C::num_q_heads, C::num_kv_heads, C::head_dim, scale, nb,
+                                        buf_.d_pages, page_stride_);
+            for (const MixPiece& pc : pieces)
+                launch_flash_prefill(buf_.attn_out + (size_t)pc.row * C::q_dim, buf_.q + (size_t)pc.row * C::q_dim,
+                                     buf_.kv_cache_k[l], buf_.kv_cache_v[l], pc.rows, pc.kv_end,
+                                     C::num_q_heads, C::num_kv_heads, C::head_dim, scale, pc.pages);
+        }
 
         if (mma(buf_.hidden, buf_.attn_out, layer.o_proj, C::hidden_size, C::q_dim)) {
             launch_gemm_mma_residual(buf_.hidden, buf_.attn_out, layer.o_proj, rows, C::hidden_size, C::q_dim);
@@ -1021,7 +1060,6 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
         int slot = 0;            // quantized cache: KIVI4 residual slot, fixed for the sequence
         std::vector<int> toks;   // chunked: prompt and the tokens given so far (to recompute it)
     };
-    if (kv_quant_) prefix_cache = false;
     std::vector<int> free_slots;
     for (int s = max_batch_ - 1; s >= 0; s--) free_slots.push_back(s);
     std::vector<Row> rows;
@@ -1084,7 +1122,7 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
     // Chunked prefill: prompts are prefilled in pieces, each step carrying the decoding rows
     // and pieces of as many prompts as fit in the step's rows (mixed_step); a prompt joins the
     // decoding rows when it is done
-    const bool chunked = chunk_ > 0 && refill && !kv_quant_;
+    const bool chunked = chunk_ > 0 && refill;
     const int budget_rows = std::min(chunk_, max_seq_);
     if (chunked && budget_rows <= max_rows) {
         fprintf(stderr, "generate_batch: the chunk budget (%d) must exceed the rows (%d)\n", chunk_, max_rows);
@@ -1142,6 +1180,8 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
             f.r.toks = std::move(w.toks);
             f.done = (int)f.r.pages.size() * KV_PAGE;
             for (int i = 0; i < need; i++) f.r.pages.push_back(pool.alloc());
+            f.r.slot = free_slots.back();
+            free_slots.pop_back();
             st.peak_pages = std::max(st.peak_pages, pool.held());
             st.cached_tokens += f.done;
             st.prefill_tokens += len - f.done;
@@ -1156,6 +1196,7 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
         else              r = std::move(rows.back()), done = r.pos, rows.pop_back();
         pool.publish(r.toks, r.pages, done / KV_PAGE);
         pool.release(r.pages);
+        free_slots.push_back(r.slot);
         waiting.push_front({r.seq, std::move(r.toks), r.left});
         st.preemptions++;
     };
@@ -1182,7 +1223,7 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
     };
     auto pool_row = [](const Row& r, int pos) { return r.pages[pos / KV_PAGE] * KV_PAGE + pos % KV_PAGE; };
 
-    std::vector<int> h_pos, h_tok, h_pages, h_slot, h_prow, h_out;
+    std::vector<int> h_pos, h_tok, h_pages, h_slot, h_prow, h_out, h_seq;
     for (;;) {
         if (chunked) start_prefill();
         else         admit();
@@ -1226,6 +1267,18 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
             CUDA_CHECK(cudaMemcpy(buf_.d_mix_pos, h_pos.data(), T * sizeof(int), cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(buf_.d_mix_prow, h_prow.data(), T * sizeof(int), cudaMemcpyHostToDevice));
             if (nb) CUDA_CHECK(cudaMemcpy(buf_.d_pos, h_pos.data(), nb * sizeof(int), cudaMemcpyHostToDevice));
+            if (kv_quant_) {
+                // Each row's page table row, and each page table row's KIVI4 residual slot
+                const int np = nb + (int)pieces.size();
+                h_seq.assign(T, 0); h_slot.assign(np, 0);
+                for (int b = 0; b < nb; b++) h_seq[b] = b, h_slot[b] = rows[b].slot;
+                for (size_t i = 0; i < pieces.size(); i++) {
+                    h_slot[nb + i] = pfs[i].r.slot;
+                    for (int j = 0; j < pieces[i].rows; j++) h_seq[pieces[i].row + j] = nb + (int)i;
+                }
+                CUDA_CHECK(cudaMemcpy(buf_.d_mix_seq, h_seq.data(), T * sizeof(int), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(buf_.d_slot, h_slot.data(), np * sizeof(int), cudaMemcpyHostToDevice));
+            }
             mixed_step(weights, nb, T, pieces);
             const int nl = nb + (int)fin.size();
             h_out.assign(nl, 0);
@@ -1253,13 +1306,13 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
                 r.toks.push_back(r.tok);
                 r.left--;
                 if (!on_token(r.seq, r.tok)) r.left = 0;
-                if (r.left == 0) pool.release(r.pages);
+                if (r.left == 0) pool.release(r.pages), free_slots.push_back(r.slot);
                 else             rows.push_back(std::move(r));
             }
             for (size_t f = fin.size(); f-- > 0;) pfs.erase(pfs.begin() + fin[f]);
             std::vector<Row> keep;
             for (Row& r : rows) {
-                if (r.left == 0) pool.release(r.pages);
+                if (r.left == 0) pool.release(r.pages), free_slots.push_back(r.slot);
                 else             keep.push_back(std::move(r));
             }
             rows.swap(keep);

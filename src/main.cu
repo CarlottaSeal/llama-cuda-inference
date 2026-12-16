@@ -235,7 +235,7 @@ int main(int argc, char** argv) {
 //  prompts only when every row has ended, for comparison;
 //  LLAMA_NO_PREFIX_CACHE=1 turns off sharing of cached prompt pages.
 //  LLAMA_KV=fp16|int8|fp8|kivi4 keeps the KV cache in kv-cache-lab's
-//  pools of that type and decodes with its attention (prefix caching off).
+//  pools of that type and decodes with its attention.
 //  LLAMA_SCORE=n scores instead of generating: each line's last n tokens
 //  are fed by decode steps and their perplexity is printed.
 // ============================================================
@@ -338,7 +338,7 @@ static int run_batch(const std::string& model_dir, const std::string& path, int 
     // LLAMA_CHUNK=n: chunked prefill, at most n rows (decode rows + prompt chunk) per step
     if (const char* ch = getenv("LLAMA_CHUNK")) {
         engine.set_prefill_chunk(atoi(ch));
-        if (engine.kv_quant() || !refill) printf("LLAMA_CHUNK ignored: chunked prefill needs the engine's cache and continuous batching\n");
+        if (!refill) printf("LLAMA_CHUNK ignored: chunked prefill needs continuous batching\n");
     }
     // LLAMA_LAZY_PAGES=1 (with LLAMA_CHUNK): KV pages on demand, preempting when the pool runs dry
     const char* lazy = getenv("LLAMA_LAZY_PAGES");
@@ -374,7 +374,7 @@ static int run_batch(const std::string& model_dir, const std::string& path, int 
     }
     printf("=== Performance (%d prompts, %d rows, %s batching) ===\n", n, rows, refill ? "continuous" : "static");
     printf("Prefill:  %.1f ms for %d prompts, %d tokens prefilled, %d from cached pages%s\n", st.prefill_ms, n,
-           st.prefill_tokens, st.cached_tokens, prefix_cache && !engine.kv_quant() ? "" : " (prefix cache off)");
+           st.prefill_tokens, st.cached_tokens, prefix_cache ? "" : " (prefix cache off)");
     printf("Decode:   %d steps in %.1f ms = %.1f steps/s, %.2f rows per step\n", st.steps, decode_ms,
            st.steps / (decode_ms / 1000.0), st.steps ? (double)st.row_steps / st.steps : 0.0);
     printf("KV pool:  peak %d of %d pages (%d positions each), %.1f MB\n", st.peak_pages, engine.kv_pages(), KV_PAGE,

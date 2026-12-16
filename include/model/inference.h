@@ -33,8 +33,8 @@
 //  Quantized KV cache (set_kv_format, batch mode only): the pools are kv-cache-lab's
 //    (kv_quant.cuh: [pages, kv_heads, 32, head_dim], FP16 / INT8 / FP8 / KIVI4) and so
 //    is decode attention. A decode step's QKV GEMV writes the new K/V to kv_new rows,
-//    append_kv quantizes them into the pages; a prefill appends its staging rows. Prefix
-//    caching is off (a prefill would have to read the quantized pages back).
+//    append_kv quantizes them into the pages; a prefill appends its staging rows. A cached
+//    prefix, or a chunked prompt's earlier pieces, are dequantized into the staging rows.
 // ============================================================
 
 struct InferenceBuffers {
@@ -70,6 +70,9 @@ struct InferenceBuffers {
     int* d_mix_pos;     // [max_seq] its position
     int* d_mix_prow;    // [max_seq] the pool row its K/V go to
     int* d_mix_out;     // [max_batch] next token of the rows that get logits
+    int* d_mix_seq;     // [max_seq] quantized cache: page table row of each row
+    half* kv_mix_k;     // [max_seq, kv_dim] quantized cache: each row's new K/V before append_kv
+    half* kv_mix_v;
 
     // Token IDs on GPU
     int* token_ids;     // [max_seq]

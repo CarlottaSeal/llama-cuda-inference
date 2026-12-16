@@ -1,4 +1,5 @@
 #include "kernels/kernels.cuh"
+#include "kernels/kv_quant.cuh"
 #include "utils/cuda_utils.cuh"
 #include <cstdio>
 #include <cmath>
@@ -1939,6 +1940,109 @@ bool test_flash_prefill() {
     return true;
 }
 
+// dequant_kv: K/V appended with append_kv into scattered pages (in two calls, so KIVI4 has a
+// residual), dequantized back. Each value must be within half a quantization step of the
+// original (plus FP16 rounding); KIVI4 K past the last full page is read from the residual and
+// must be exact.
+bool test_dequant_kv() {
+    printf("Testing dequant_kv... ");
+    const int H = 8, D = 64, N = 100, np = (N + PAGE - 1) / PAGE, pool_pages = 2 * np + 1;
+    std::vector<float> kf(N * H * D), vf(N * H * D);
+    srand(7);
+    for (auto& x : kf) x = (rand() / (float)RAND_MAX - 0.5f) * 8.0f;
+    for (auto& x : vf) x = (rand() / (float)RAND_MAX - 0.5f) * 2.0f;
+    std::vector<half> kh = to_half(kf), vh = to_half(vf);
+    kf = to_float(kh), vf = to_float(vh);
+    std::vector<int> pg(np), pos(N), zero(N, 0);
+    for (int i = 0; i < np; i++) pg[i] = 2 * (np - 1 - i) + 1;
+    for (int i = 0; i < N; i++) pos[i] = i;
+
+    half *d_k, *d_v, *d_ok, *d_ov;
+    int *d_pg, *d_pos, *d_zero, *d_slot;
+    CUDA_CHECK(cudaMalloc(&d_k, N * H * D * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_v, N * H * D * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_ok, N * H * D * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_ov, N * H * D * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_pg, np * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_pos, N * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_zero, N * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_slot, sizeof(int)));
+    CUDA_CHECK(cudaMemcpy(d_k, kh.data(), N * H * D * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_v, vh.data(), N * H * D * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_pg, pg.data(), np * sizeof(int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_pos, pos.data(), N * sizeof(int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_zero, zero.data(), N * sizeof(int), cudaMemcpyHostToDevice));
+    const int one = 1;
+    CUDA_CHECK(cudaMemcpy(d_slot, &one, sizeof(int), cudaMemcpyHostToDevice));
+
+    const size_t slots = (size_t)pool_pages * H * PAGE;
+    for (KvType t : {KvType::FP16, KvType::INT8, KvType::FP8, KvType::KIVI4}) {
+        const bool kivi = t == KvType::KIVI4;
+        PagedKV kv{};
+        kv.kv_heads = H, kv.head_dim = D, kv.type = t, kv.gqa = 4;
+        kv.pages = d_pg, kv.page_stride = 0, kv.res_slot = d_slot;
+        const size_t bytes = slots * D / 2 * kv_pair_bytes(t);
+        CUDA_CHECK(cudaMalloc(&kv.k, bytes));
+        CUDA_CHECK(cudaMalloc(&kv.v, bytes));
+        CUDA_CHECK(cudaMemset(kv.k, 0xff, bytes));
+        CUDA_CHECK(cudaMemset(kv.v, 0xff, bytes));
+        if (t != KvType::FP16) {
+            CUDA_CHECK(cudaMalloc(&kv.k_scale, kivi ? slots / PAGE * 2 * D * sizeof(half) : slots * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&kv.v_scale, slots * 4));
+        }
+        if (kivi) CUDA_CHECK(cudaMalloc(&kv.k_res, 2 * H * PAGE * D * sizeof(half)));
+        append_kv(kv, d_k, d_v, d_zero, d_pos, 70);
+        append_kv(kv, d_k + 70 * H * D, d_v + 70 * H * D, d_zero, d_pos + 70, N - 70);
+        dequant_kv(d_ok, d_ov, kv, 0, N, N);
+        std::vector<half> ok(N * H * D), ov(N * H * D);
+        CUDA_CHECK(cudaMemcpy(ok.data(), d_ok, ok.size() * sizeof(half), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(ov.data(), d_ov, ov.size() * sizeof(half), cudaMemcpyDeviceToHost));
+
+        // Half a step of each value's quantization group, from the original values
+        auto step = [&](const std::vector<float>& x, int p, int h, int d, bool is_k) {
+            const float* row = &x[((size_t)p * H + h) * D];
+            if (t == KvType::FP16) return 0.0f;
+            if (t == KvType::INT8 || t == KvType::FP8) {
+                float amax = 0;
+                for (int e = 0; e < D; e++) amax = fmaxf(amax, fabsf(row[e]));
+                return t == KvType::INT8 ? amax / 127 * 0.5f : fabsf(row[d]) / 16 + amax / 448 * 0.01f;
+            }
+            float lo = 1e30f, hi = -1e30f;
+            if (is_k) {   // per channel over the page
+                for (int r = p / PAGE * PAGE; r < p / PAGE * PAGE + PAGE; r++) {
+                    const float y = x[((size_t)r * H + h) * D + d];
+                    lo = fminf(lo, y), hi = fmaxf(hi, y);
+                }
+            } else {
+                for (int e = 0; e < D; e++) lo = fminf(lo, row[e]), hi = fmaxf(hi, row[e]);
+            }
+            return (hi - lo) / 15 * 0.5f + 0.01f * (hi - lo);
+        };
+        float worst = 0;
+        for (int p = 0; p < N; p++)
+            for (int h = 0; h < H; h++)
+                for (int d = 0; d < D; d++) {
+                    const size_t i = ((size_t)p * H + h) * D + d;
+                    const float ek = fabsf(__half2float(ok[i]) - kf[i]), ev = fabsf(__half2float(ov[i]) - vf[i]);
+                    const bool res = kivi && p >= N / PAGE * PAGE;
+                    const float tk = res ? 0.0f : step(kf, p, h, d, true) + fabsf(kf[i]) * 1e-3f;
+                    const float tv = step(vf, p, h, d, false) + fabsf(vf[i]) * 1e-3f;
+                    if (ek > tk || ev > tv) {
+                        fprintf(stderr, "  %s pos %d head %d dim %d: K %f vs %f, V %f vs %f\n", kv_name(t), p, h, d,
+                                __half2float(ok[i]), kf[i], __half2float(ov[i]), vf[i]);
+                        return false;
+                    }
+                    worst = fmaxf(worst, fmaxf(ek, ev));
+                }
+        printf("%s %.3f ", kv_name(t), worst);
+        cudaFree(kv.k); cudaFree(kv.v); cudaFree(kv.k_scale); cudaFree(kv.v_scale); cudaFree(kv.k_res);
+    }
+    cudaFree(d_k); cudaFree(d_v); cudaFree(d_ok); cudaFree(d_ov);
+    cudaFree(d_pg); cudaFree(d_pos); cudaFree(d_zero); cudaFree(d_slot);
+    printf("PASSED (max abs err)\n");
+    return true;
+}
+
 int main() {
     printf("=== Kernel Unit Tests ===\n\n");
 
@@ -1986,6 +2090,7 @@ int main() {
 
     // Batched decode
     run(test_batched_decode,  "Batched decode");
+    run(test_dequant_kv,      "Quantized KV dequant");
 
     printf("\n=== Results: %d passed, %d failed ===\n", passed, failed);
     return (failed > 0) ? 1 : 0;
