@@ -11,7 +11,7 @@ capital and largest city. Paris is the most populous urban area in the European 
 
 **Status:** runs the official `meta-llama/Llama-3.2-1B` checkpoint end to end. Greedy output
 matches HF `transformers` token for token on the prompts checked (see [Correctness](#correctness)).
-Every kernel is also unit-tested against a CPU reference (22 tests), and the forward pass runs
+Every kernel is also unit-tested against a CPU reference (24 tests), and the forward pass runs
 clean under `compute-sanitizer`. Decode runs at ~273 tok/s at 128 tokens and ~254 tok/s for 200
 tokens after an 1802-token prompt. A split-KV decode attention kernel keeps long contexts from slowing it down. It started at ~14.6:
 transposing weights at load time brought it to ~51, a dedicated M=1 GEMV to ~200, fusing
@@ -45,6 +45,9 @@ verified in one batched step and identical to plain greedy decode: up to 4× on 
 its context; see [Prompt-lookup decoding](#prompt-lookup-decoding). The quantized cache works
 with chunked prefill and prefix caching too; see
 [Chunked prefill and prefix caching on the quantized cache](#chunked-prefill-and-prefix-caching-on-the-quantized-cache).
+Temperature and top-p sampling draw each token from a hash of (seed, sequence, position), so a
+sequence samples the same text alone, in a batch or with lookup drafts, for ~4% of step time;
+see [Sampling](#sampling).
 
 ## Architecture
 
@@ -62,7 +65,7 @@ Token IDs ──► Embedding Lookup ──► hidden[seq, 2048]
                                    │
               ┌────────────────────┘
               ▼
-         Final RMSNorm ──► LM Head (GEMM) ──► Greedy Argmax ──► Token
+         Final RMSNorm ──► LM Head (GEMM) ──► Argmax / Sample ──► Token
 ```
 
 ## Kernels
@@ -86,6 +89,7 @@ Every kernel is written from first principles. Three optimization levels for GEM
 | **Flash Attention** | `attention.cu` | Online softmax over KV tiles | KV tiles of 32, running (m, l, O) — O(head_dim) memory per block (prefill) |
 | **Split-KV decode attention** | `attention.cu` | (KV head, KV chunk) per warp | All 4 GQA Q heads per K/V read, 128-bit K rows, last-block merge of (m, l, O) (decode) |
 | **Tensor Core prefill attention** | `attention.cu` | 64 query rows per block, 16 per warp | `mma.sync` m16n8k16, S/P/O in registers, cp.async double-buffered K/V, XOR-swizzled shmem + `ldmatrix`, causal tile skip (prefill) |
+| **Sampling** | `sample.cu` | 1 block of 1024 threads per row | Top-p threshold by bisection over the logits (no sort), token picked in index order through a block prefix scan, counter-based RNG |
 
 ### GEMM Optimization Path
 
@@ -252,7 +256,8 @@ llama-cuda-inference/
 │   │   ├── rope.cu                     # Rotary Position Embedding
 │   │   ├── gemm.cu                     # GEMM variants (naive/tiled/wmma/mma.sync) + decode GEMV
 │   │   ├── attention.cu                # Naive + Flash Attention with GQA
-│   │   └── kv_quant.cu                 # INT8/FP8/KIVI4 append + decode attention (from kv-cache-lab)
+│   │   ├── kv_quant.cu                 # INT8/FP8/KIVI4 append + decode attention (from kv-cache-lab)
+│   │   └── sample.cu                   # Temperature / top-p sampling
 │   ├── model/
 │   │   ├── inference.cu                # Forward pass orchestration
 │   │   ├── safetensors.cpp             # Safetensors parser (mmap / MapViewOfFile, hand-written JSON)
@@ -301,6 +306,7 @@ token also needs "Read contents of gated repos you can access" enabled.
 ./llama_inference ./models/Llama-3.2-1B "The future of AI is" 256
 ./llama_inference ./models/Llama-3.2-1B @prompts.txt 256    # continuous batching: one prompt per line, 8 rows
 LLAMA_LOOKUP=7 ./llama_inference ./models/Llama-3.2-1B "The future of AI is" 256   # prompt-lookup drafts
+LLAMA_TEMP=0.8 LLAMA_TOP_P=0.9 LLAMA_SEED=1 ./llama_inference ./models/Llama-3.2-1B "The future of AI is" 256
 ```
 
 ### Run Tests
@@ -1505,6 +1511,64 @@ as with the FP16 cache (2836–2894 ms in total). The dequantization grows with 
 1918 ms with the FP16 cache (+9–11%, about 1.4 ms a piece), and in pieces of 1024 1727 and 1741
 against 1682 (+3%). A prefill kernel that reads the quantized pages itself would remove that.
 
+### Sampling
+
+`LLAMA_TEMP` (0, the default, is greedy), `LLAMA_TOP_P` (default 1) and `LLAMA_SEED` (default 0)
+work in single-prompt mode, batch mode and with `LLAMA_LOOKUP`:
+
+```bash
+LLAMA_TEMP=0.8 LLAMA_TOP_P=0.9 LLAMA_SEED=1 ./llama_inference ./models/Llama-3.2-1B @prompts.txt 256
+```
+
+- **Counter-based random numbers.** The number for a draw is splitmix64 of (seed, the sequence's
+  index in the prompts file, the position of the token being drawn), not a generator state that
+  advances. A sequence therefore draws the same tokens whatever else is in its batch, and the
+  sampler needs no state across steps, so it runs inside the captured decode graph like the
+  argmax it replaces (it reads the position from the device, writes the next input token).
+- **Top-p without a sort.** One 1024-thread block per row works on s = (logit − max) / T. The kept
+  set is every token with s ≥ x, where x is the largest threshold whose mass (the sum of e^s over
+  s ≥ x) is still ≥ top_p of the total, found by 24 rounds of bisection, each one pass over the
+  128K logits. Ties at the threshold are kept.
+- **Pick in index order.** u in [0, kept mass) is located through an inclusive scan of
+  per-thread sums over contiguous chunks; the one thread whose chunk holds u walks it. Every
+  reduction runs in a fixed order, so the same logits always give the same token.
+- **Lookup drafts stay valid.** Row b of a verify step draws position pos + b + 1 with the same
+  number plain decode would use there, so a draft is accepted when the sampled token equals it
+  and the text is the same as plain sampling.
+
+Unit test: one row of 1000 logits drawn 40000 times (a different position each), T = 0.7, top-p
+= 0.8: every token lands in the CPU's top-p set (141 tokens), the largest frequency error is 2.33
+standard deviations and the total variation from the truncated softmax 0.023, about what 40000
+draws give by chance (≲0.024); a top-p of 10⁻⁶ returns the argmax; the same seed gives the same
+draws; and a row drawn through the decode-graph path (position on the device) gets the same token
+as through the explicit-position path.
+
+Same text, T = 0.8, top-p 0.9 (12 short prompts, 40 tokens, unless noted):
+
+| run against 8 rows, seed 1 | identical |
+|---|---|
+| 1 row, 3 rows, static batches, prefix cache off, CUDA Graph off | 12 / 12 each |
+| seed 2 | 0 / 12 |
+| prompt lookup k = 7 against plain sampling, single prompt, 200 tokens | 4 / 4 prompts |
+| 24 prompts, 300 tokens, chunk 256: lazy pages (no preemption) against reserved | 8 / 24; 24 / 24 with `LLAMA_NO_STREAM_K=1` |
+| the same, 64-page pool (19 preemptions), stream-K off | 1 / 24 (greedy: 22 / 24) |
+| the same, whole-prompt prefill against chunk 256, stream-K off | 2 / 24 |
+
+The decode steps are batch-invariant, so batch size does not change the text. Anything that
+changes a logit in its last bits does: stream-K's split of a mixed-step GEMM depends on the
+step's row count, a chunked prompt's attention runs over pages piece by piece, and a preempted
+sequence's tokens are recomputed by the prefill kernels, not the decode ones. Greedy decode only
+changes a token where the top two nearly tie, which on this text is rare; a sampled draw changes
+whenever u falls within that last-bit difference of a boundary, and from there the text diverges.
+A top-p of 10⁻⁶ matches greedy on 9–11 of 12
+prompts depending on the seed: the rest hit two tokens with the same FP16 logit, which greedy
+breaks to the lower index and sampling at random.
+
+Cost (decode, 300 new tokens): one sequence 267–275 → 263 tok/s (~0.1 ms per token); 8 rows
+218–220 → 211–212 steps/s, 4.55 → 4.73 ms per step (~4%), of which the bisection is most: with
+top-p 1 the step is 4.60 ms. `compute-sanitizer` memcheck: 0 errors on the unit tests, batch mode
+with chunk 64, and lookup with sampling.
+
 ## Known Optimization Opportunities
 
 Done:
@@ -1531,6 +1595,7 @@ Done:
 - **Lazy KV pages and preemption** (see [Lazy KV pages and preemption](#lazy-kv-pages-and-preemption)): pages taken as a sequence grows; when none is left the newest sequence is preempted and recomputed through chunked prefill. 24 decode-heavy prompts, 8 rows, 128-page pool: 770–775 → 968–980 tok/s, 2.93 → 4.02 rows per step, preempted sequences stall 1.1–1.5 s.
 - **Prompt-lookup decoding** (see [Prompt-lookup decoding](#prompt-lookup-decoding)): drafts from the context's own n-grams, verified as rows of one batched decode step, same text as plain greedy. Copying a 60-line class: 263–274 → 1097–1112 tok/s at k = 7; ~4% slower at worst when no draft is right.
 - **Chunked prefill and prefix caching on the quantized cache** (see [Chunked prefill and prefix caching on the quantized cache](#chunked-prefill-and-prefix-caching-on-the-quantized-cache)): pages dequantized into the FP16 staging rows for the prefill attention. 16 shared-prefix prompts with INT8: 769 → 1323 tok/s with the prefix cache; 24 mixed prompts: longest token gap ~540 → ~14 ms with chunking; agreement with FP16 unchanged.
+- **Sampling** (see [Sampling](#sampling)): temperature and top-p with random numbers hashed from (seed, sequence, position), inside the decode graph; the same text alone, in any batch and with lookup drafts. ~4% of step time at 8 rows.
 
 Not implemented yet, in the order the measurements suggest:
 
@@ -1547,8 +1612,7 @@ Not implemented yet, in the order the measurements suggest:
 
 ## Limitations
 
-- Greedy decoding only (`sample_top_p` is a stub that falls back to greedy).
-- Output is not batch-invariant: stream-K's split of a prefill GEMM depends on the row count, so a prompt prefilled after a cached prefix can round differently from a full prefill and, rarely, change a greedy token (`LLAMA_NO_STREAM_K=1` restores it; see [Prefix caching](#prefix-caching)).
+- Output is not batch-invariant: stream-K's split of a prefill GEMM depends on the row count, so a prompt prefilled after a cached prefix can round differently from a full prefill and, rarely, change a greedy token (`LLAMA_NO_STREAM_K=1` restores it; see [Prefix caching](#prefix-caching)). Sampled text is far more sensitive to this than greedy text, and also changes with chunked prefill and preemption (see [Sampling](#sampling)).
 - Batch mode runs up to 8 rows. A prompt's KV pages for its whole budget are reserved when it is admitted unless `LLAMA_LAZY_PAGES=1`, and without `LLAMA_CHUNK` its prefill pauses the other rows' decoding.
 - Model shape is hardcoded in `llama_config.h` for Llama 3.2 1B, with `max_seq_len` = 131072; contexts are measured to 32K.
 - `LLAMA_KV` works in batch mode only; prefill attention runs on FP16 staging rows, with a cached prefix or a chunked prompt's earlier pieces dequantized into them.
