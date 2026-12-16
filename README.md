@@ -1282,9 +1282,12 @@ LLAMA_CHUNK=256 ./llama_inference ./models/Llama-3.2-1B @prompts.txt 256 8
 - **No staging rows.** The piece's K/V go into the prompt's pages before its attention, so the
   earlier pieces are read in place. A prefix-cache hit simply starts the first piece after the
   shared pages, with nothing gathered.
-- **Scheduler.** One prompt at a time is being prefilled; it joins the decoding rows when its last
-  piece is done. Steps with no prompt piece are the usual graph-replayed decode steps. Mixed steps
-  run eagerly and the host waits on each one.
+- **Scheduler.** A step's rows are filled in order: the decoding rows, then pieces of the prompts
+  in prefill, oldest first, until the budget is spent; a new prompt starts while a row is free and
+  the prompts before it leave rows in the budget. Each piece has its own page table row and its
+  own prefill attention launch. A prompt joins the decoding rows when its last piece is done.
+  Steps with no prompt piece are the usual graph-replayed decode steps. Mixed steps run eagerly
+  and the host waits on each one.
 - Off with `LLAMA_KV` and with static batches (both keep whole-prompt prefill).
 
 Workload (`scripts/mixed_prompts.py`): 24 book excerpts of 500 to 8000 tokens (66,000 in total)
@@ -1330,6 +1333,18 @@ back into the staging rows first. Without it chunking costs 4% here: the prompts
 arrive together, so the whole-prompt run prefills 8 of them before any decoding starts, and the
 chunked run spreads the same 27,216 tokens over 112 mixed steps (token gap median 4.8 → 8.8 ms).
 `compute-sanitizer` memcheck: 0 errors on 6 of the mixed prompts at n = 256, 4 rows.
+
+Several prompts per step came after the measurements above, which prefilled one prompt at a time.
+It changes little, measured against that version in the same session (3 runs each, chunk 256, 8
+rows). On the workloads above the prompts are long enough to fill a step's budget alone, so only a
+prompt's last piece shares its step: mixed steps 282 → 274 (mixed prompts) and 112 → 109 (shared
+prefix, cache off), throughput within run-to-run spread. With 48 short prompts (40 to 120 tokens,
+32 to 128 new tokens) the mixed steps halve, 48 → 23, but tok/s and TTFT stay within the spread
+(1540–1572 one at a time, 1536–1583 packed). A row frees up one at a time as sequences end, so after
+the first 8 prompts there is rarely more than one prompt to start: here the 8 rows are the limit,
+not the prefill. Outputs differ from the one-at-a-time version in 2 of 48 (short) and up to 6 of
+24 (mixed) sequences, late, from the different row counts of the mixed steps (see batch
+invariance above). memcheck: 0 errors on 12 short prompts with 4 rows at n = 128.
 
 ### Lazy KV pages and preemption
 
@@ -1468,7 +1483,7 @@ Not implemented yet, in the order the measurements suggest:
 
    Removing the ramp would take a persistent kernel that streams a whole layer's weights in one launch, for at most ~4%.
 
-2. **Scheduling around prefill** — Preemption recomputes; swapping a preempted sequence's pages to host memory would avoid the 5576–8000 recomputed tokens at the price of PCIe copies, and the victim is simply the newest sequence. Lazy pages need chunked prefill. Prefix caching matches whole pages only, so up to 31 shared tokens past the last full page are prefilled again. Chunked prefill works only with the engine's FP16 cache, keeps one prompt in prefill at a time, and does not yet shrink the activation buffers, which are still sized for the longest prompt.
+2. **Scheduling around prefill** — Preemption recomputes; swapping a preempted sequence's pages to host memory would avoid the 5576–8000 recomputed tokens at the price of PCIe copies, and the victim is simply the newest sequence. Lazy pages need chunked prefill. Prefix caching matches whole pages only, so up to 31 shared tokens past the last full page are prefilled again. Chunked prefill works only with the engine's FP16 cache, and does not yet shrink the activation buffers, which are still sized for the longest prompt.
 
 3. **Speculative decoding with a draft model** — Prompt-lookup drafts only help when the output repeats its context (13–17% accepted on fresh text). A draft model would propose tokens for any text, but Llama 3.2 1B is already the smallest of its family, so it would need a smaller model with the same tokenizer or self-drafting (e.g. early-exit layers). Verification would reuse the batched step.
 
