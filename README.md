@@ -88,7 +88,7 @@ Every kernel is written from first principles. Three optimization levels for GEM
 | **Attention Naive** | `attention.cu` | Materialize S matrix | 3-pass (QK^T → causal mask + softmax → SV), shmem for scores |
 | **Flash Attention** | `attention.cu` | Online softmax over KV tiles | KV tiles of 32, running (m, l, O) — O(head_dim) memory per block (prefill) |
 | **Split-KV decode attention** | `attention.cu` | (KV head, KV chunk) per warp | All 4 GQA Q heads per K/V read, 128-bit K rows, last-block merge of (m, l, O) (decode) |
-| **Tensor Core prefill attention** | `attention.cu` | 64 query rows per block, 16 per warp | `mma.sync` m16n8k16, S/P/O in registers, cp.async double-buffered K/V, XOR-swizzled shmem + `ldmatrix`, causal tile skip (prefill) |
+| **Tensor Core prefill attention** | `attention.cu` | 64 query rows per block, 16 per warp | `mma.sync` m16n8k16, S/P/O in registers, cp.async double-buffered K/V, XOR-swizzled shmem + `ldmatrix`, causal tile skip (prefill); K/V source is a template: FP16 cache by cp.async, or quantized pages copied raw and dequantized in shared memory |
 | **Sampling** | `sample.cu` | 1 block of 1024 threads per row | Top-p threshold by bisection over the logits (no sort), token picked in index order through a block prefix scan, counter-based RNG |
 
 ### GEMM Optimization Path
@@ -1509,7 +1509,63 @@ from 869–870 to 895–899 tok/s (INT8) and 878–882 to 893–894 (KIVI4). The
 as with the FP16 cache (2836–2894 ms in total). The dequantization grows with the prompt: a single
 32K prompt prefilled in pieces of 256 takes 2096 ms with INT8 and 2128 ms with KIVI4 against
 1918 ms with the FP16 cache (+9–11%, about 1.4 ms a piece), and in pieces of 1024 1727 and 1741
-against 1682 (+3%). A prefill kernel that reads the quantized pages itself would remove that.
+against 1682 (+3%). A prefill kernel that reads the quantized pages itself would remove that;
+see the next section for how far it does.
+
+### Prefill attention over the quantized pages
+
+`LLAMA_DIRECT_PREFILL=1` (with `LLAMA_KV`) skips the staging rows: the Tensor Core prefill kernel
+reads a cached prefix or a prompt's earlier pieces straight from their INT8 / FP8 / KIVI4 pages
+and its own new rows from FP16. It is opt-in because it only wins for INT8 and FP8 at one chunk size.
+
+- **The K/V source is a template parameter** of `flash_prefill_kernel`; the math is unchanged.
+  The FP16 cache source is the old cp.async loader. The quantized source copies a tile's raw
+  bytes and scales (8.5 KB for INT8, 4.8 KB for KIVI4) into a shared-memory stage one tile ahead
+  by cp.async. Before the tile is used, the block turns the stage into the FP16 tile with
+  dequant_kv's arithmetic (KIVI4's partial last page from the residual slot). The two raw
+  stages reuse Q's space once Q is in registers, so a block needs 33 KB (INT8) or 26 KB
+  (KIVI4) instead of 42 / 34 KB.
+- **Bit-identical to dequant + staging.** The unit test checks it for all four formats, with
+  the boundary between pages and FP16 rows at 70 and 33, so the KIVI4 residual page is crossed.
+  End to end, the generated text is identical with and without the flag for every format, on
+  16 shared-prefix prompts (prefix cache) and 6 mixed prompts at chunk 256.
+
+How it got there, chunk 256, 32K prompt (time in mixed steps; rows from different sessions, which drift by up to 2%):
+
+| version | INT8 | KIVI4 | FP16 pool |
+|---|---|---|---|
+| dequant + staging (default) | 2072–2076 ms | 2106–2120 ms | 2082–2094 ms |
+| plain loads, dequantized on the way into shared memory | 2587–2589 | 3215–3226 | 2422 |
+| raw bytes by cp.async one tile ahead, converted in shared memory | 2010–2012 | 2201–2202 | 1892–1896 |
+| + one block per KV head (4 Q heads, 32 positions, 8 warps) | 2149–2155 | 2239–2243 | 2033 |
+| one Q head per block again, raw stages in Q's space (final) | 1993–2018 | 2175–2183 | |
+
+Plain loads exposed the latency: even the FP16 pool, with nothing to convert, ran 14% slower
+than with staging. cp.async brought the FP16 pool level with the engine's own FP16 cache
+(1892–1896 against 1901–1907 ms). What remains for INT8 and KIVI4 is the conversion, repeated by
+every block that reads a tile: a 256-row piece has 4 blocks of query rows × 32 Q heads, so each
+tile is dequantized 128 times, where dequant_kv does it once. Putting the 4 Q heads that share a
+KV head in one block halves that, but halves the block count too, and at chunk 256 it was slower;
+it is not kept. The final kernel uses 167 registers, no spills.
+
+The final kernel against staging, same session, interleaved (3 runs at chunk 256, 2 at the others):
+
+| chunk | engine FP16 | INT8 staging | INT8 direct | FP8 staging | FP8 direct | KIVI4 staging | KIVI4 direct |
+|---|---|---|---|---|---|---|---|
+| 128 | 2402–2412 ms | 2697–2719 | 2870–2927 | 2678–2720 | 2773–2781 | 2773–2795 | 3037–3040 |
+| 256 | 1892–1913 | 2057–2078 | 1993–2018 | 2055–2080 | 1932–1938 | 2109–2111 | 2175–2183 |
+| 512 | 1757–1764 | 1841 | 1900 | 1840–1848 | 1826–1832 | 1856–1873 | 2154–2165 |
+| 1024 | 1677–1682 | 1719–1729 | 1851–1856 | 1716–1721 | 1783–1786 | 1732–1733 | 1970–1980 |
+
+It wins only where the conversion is cheap and the grid is the right size: FP8, whose bytes
+convert to FP16 pairs in one instruction, −6% at chunk 256 (from +8% over the FP16 cache to
++2%) and −1% at 512; INT8 −2 to −4% at 256 only; KIVI4, with a scale and offset per value, never.
+Larger pieces have more blocks converting the same tiles, and the conversion outgrows the staging
+rows it saves. At 128 the grid is 64 blocks for 70 SMs, each walking up to 500 tiles one after
+another with the conversion between two barriers on every tile, while dequant_kv is spread over
+the whole GPU. With the flag off the FP16 path is the same kernel through the template: 2K
+prefill 50.3–52.5 ms before and 50.3–53.8 after (5 interleaved runs). `compute-sanitizer`
+memcheck: 0 errors with INT8 and KIVI4, prefix cache and chunk 128.
 
 ### Sampling
 
@@ -1595,6 +1651,7 @@ Done:
 - **Lazy KV pages and preemption** (see [Lazy KV pages and preemption](#lazy-kv-pages-and-preemption)): pages taken as a sequence grows; when none is left the newest sequence is preempted and recomputed through chunked prefill. 24 decode-heavy prompts, 8 rows, 128-page pool: 770–775 → 968–980 tok/s, 2.93 → 4.02 rows per step, preempted sequences stall 1.1–1.5 s.
 - **Prompt-lookup decoding** (see [Prompt-lookup decoding](#prompt-lookup-decoding)): drafts from the context's own n-grams, verified as rows of one batched decode step, same text as plain greedy. Copying a 60-line class: 263–274 → 1097–1112 tok/s at k = 7; ~4% slower at worst when no draft is right.
 - **Chunked prefill and prefix caching on the quantized cache** (see [Chunked prefill and prefix caching on the quantized cache](#chunked-prefill-and-prefix-caching-on-the-quantized-cache)): pages dequantized into the FP16 staging rows for the prefill attention. 16 shared-prefix prompts with INT8: 769 → 1323 tok/s with the prefix cache; 24 mixed prompts: longest token gap ~540 → ~14 ms with chunking; agreement with FP16 unchanged.
+- **Prefill attention over the quantized pages** (see [Prefill attention over the quantized pages](#prefill-attention-over-the-quantized-pages)), opt-in: raw tiles copied by cp.async and dequantized in shared memory, bit-identical to the staging path. 32K prompt at chunk 256: FP8 2055–2080 → 1932–1938 ms (−6%), INT8 −2 to −4%, KIVI4 +3%; slower at chunk 128 and 1024, where block count or repeated conversion dominates.
 - **Sampling** (see [Sampling](#sampling)): temperature and top-p with random numbers hashed from (seed, sequence, position), inside the decode graph; the same text alone, in any batch and with lookup drafts. ~4% of step time at 8 rows.
 
 Not implemented yet, in the order the measurements suggest:
@@ -1606,7 +1663,7 @@ Not implemented yet, in the order the measurements suggest:
 
    Removing the ramp would take a persistent kernel that streams a whole layer's weights in one launch, for at most ~4%.
 
-2. **Scheduling around prefill** — Preemption recomputes; swapping a preempted sequence's pages to host memory would avoid the 5576–8000 recomputed tokens at the price of PCIe copies, and the victim is simply the newest sequence. Lazy pages need chunked prefill. Prefix caching matches whole pages only, so up to 31 shared tokens past the last full page are prefilled again. With the quantized cache a chunked prompt's earlier pieces are dequantized for every piece (+9–11% prefill time for a 32K prompt in pieces of 256). Chunked prefill does not yet shrink the activation buffers, which are still sized for the longest prompt.
+2. **Scheduling around prefill** — Preemption recomputes; swapping a preempted sequence's pages to host memory would avoid the 5576–8000 recomputed tokens at the price of PCIe copies, and the victim is simply the newest sequence. Lazy pages need chunked prefill. Prefix caching matches whole pages only, so up to 31 shared tokens past the last full page are prefilled again. With the quantized cache a chunked prompt's earlier pieces are dequantized for every piece (+9–11% prefill time for a 32K prompt in pieces of 256); reading the pages in the attention kernel saves 2–6% (INT8, FP8) at chunk 256 only, because every block of query rows converts the same tiles again. A prefill split over the KV length, as decode is, would give small pieces more blocks. Chunked prefill does not yet shrink the activation buffers, which are still sized for the longest prompt.
 
 3. **Speculative decoding with a draft model** — Prompt-lookup drafts only help when the output repeats its context (13–17% accepted on fresh text). A draft model would propose tokens for any text, but Llama 3.2 1B is already the smallest of its family, so it would need a smaller model with the same tokenizer or self-drafting (e.g. early-exit layers). Verification would reuse the batched step.
 
@@ -1615,7 +1672,7 @@ Not implemented yet, in the order the measurements suggest:
 - Output is not batch-invariant: stream-K's split of a prefill GEMM depends on the row count, so a prompt prefilled after a cached prefix can round differently from a full prefill and, rarely, change a greedy token (`LLAMA_NO_STREAM_K=1` restores it; see [Prefix caching](#prefix-caching)). Sampled text is far more sensitive to this than greedy text, and also changes with chunked prefill and preemption (see [Sampling](#sampling)).
 - Batch mode runs up to 8 rows. A prompt's KV pages for its whole budget are reserved when it is admitted unless `LLAMA_LAZY_PAGES=1`, and without `LLAMA_CHUNK` its prefill pauses the other rows' decoding.
 - Model shape is hardcoded in `llama_config.h` for Llama 3.2 1B, with `max_seq_len` = 131072; contexts are measured to 32K.
-- `LLAMA_KV` works in batch mode only; prefill attention runs on FP16 staging rows, with a cached prefix or a chunked prompt's earlier pieces dequantized into them.
+- `LLAMA_KV` works in batch mode only; by default prefill attention runs on FP16 staging rows, with a cached prefix or a chunked prompt's earlier pieces dequantized into them (`LLAMA_DIRECT_PREFILL=1` reads the pages instead).
 - Special-token strings in the prompt text (e.g. a literal `<|eot_id|>`) are tokenized as plain text; HF matches them as added tokens first.
 
 ## License
