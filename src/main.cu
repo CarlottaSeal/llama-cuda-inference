@@ -313,11 +313,25 @@ static int run_batch(const std::string& model_dir, const std::string& path, int 
     for (int nb = 1; nb <= rows; nb++) graphs &= engine.prepare_batch_graph(weights, nb);
     printf("Decode graphs (1..%d rows): %s\n\n", rows, graphs ? "captured" : "off");
 
+    // LLAMA_CHUNK=n: chunked prefill, at most n rows (decode rows + prompt chunk) per step
+    if (const char* ch = getenv("LLAMA_CHUNK")) {
+        engine.set_prefill_chunk(atoi(ch));
+        if (engine.kv_quant() || !refill) printf("LLAMA_CHUNK ignored: chunked prefill needs the engine's cache and continuous batching\n");
+    }
+
     std::vector<std::vector<int>> gen(n);
     std::vector<bool> eos(n, false);
-    auto t0 = std::chrono::high_resolution_clock::now();
+    // Host time of each sequence's tokens: first token (from the start) and the gaps between tokens
+    using clk = std::chrono::high_resolution_clock;
+    std::vector<clk::time_point> last_tok(n);
+    std::vector<double> ttft, gaps;
+    auto t0 = clk::now();
     LlamaInference::BatchStats st = engine.generate_batch(weights, toks, budget, rows,
         [&](int i, int token) {
+            const auto now = clk::now();
+            if (gen[i].empty() && !eos[i]) ttft.push_back(std::chrono::duration<double, std::milli>(now - t0).count());
+            else gaps.push_back(std::chrono::duration<double, std::milli>(now - last_tok[i]).count());
+            last_tok[i] = now;
             if (token == tokenizer.eos_id()) { eos[i] = true; return false; }
             gen[i].push_back(token);
             return true;
@@ -340,6 +354,15 @@ static int run_batch(const std::string& model_dir, const std::string& path, int 
            st.steps / (decode_ms / 1000.0), st.steps ? (double)st.row_steps / st.steps : 0.0);
     printf("KV pool:  peak %d of %d pages (%d positions each), %.1f MB\n", st.peak_pages, engine.kv_pages(), KV_PAGE,
            engine.kv_cache_mb());
+    if (st.mixed_steps)
+        printf("Chunked:  %d steps carried prompt chunks, %.1f ms\n", st.mixed_steps, st.mixed_ms);
+    auto pct = [](std::vector<double> v, double q) {
+        if (v.empty()) return 0.0;
+        std::sort(v.begin(), v.end());
+        return v[std::min(v.size() - 1, (size_t)(q * v.size()))];
+    };
+    printf("Latency:  TTFT median %.1f ms, max %.1f ms; token gap median %.2f ms, p99 %.2f ms, max %.1f ms\n",
+           pct(ttft, 0.5), pct(ttft, 1.0), pct(gaps, 0.5), pct(gaps, 0.99), pct(gaps, 1.0));
     printf("Total:    %d tokens in %.1f ms = %.1f tok/s\n", total, total_ms, total / (total_ms / 1000.0));
 
     engine.cleanup();

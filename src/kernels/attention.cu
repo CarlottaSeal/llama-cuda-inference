@@ -533,6 +533,8 @@ flash_decode_kernel(half* __restrict__ O, const half* __restrict__ Q,
 //    - tile skip: a block stops at its last row's position, so tiles
 //      entirely above the diagonal are never loaded
 //    - FP16 output
+//    - paged K/V (optional): position p is row pages[p / KV_PAGE]·KV_PAGE
+//      + p % KV_PAGE of the pool, for a chunked prefill into its own pages
 // ============================================================
 
 namespace fa {
@@ -553,7 +555,8 @@ __device__ __forceinline__ float neg_inf() { return __int_as_float(0xff800000); 
 __global__ void __launch_bounds__(fa::T)
 flash_prefill_kernel(half* __restrict__ O, const half* __restrict__ Q,
                      const half* __restrict__ K, const half* __restrict__ V,
-                     int seq_len, int kv_len, int num_q_heads, int num_kv_heads, float scale) {
+                     int seq_len, int kv_len, int num_q_heads, int num_kv_heads, float scale,
+                     const int* __restrict__ pages) {
     using namespace fa;
     constexpr int KD = D / 16, NS = BC / 8, NO = D / 8;
 
@@ -583,7 +586,9 @@ flash_prefill_kernel(half* __restrict__ O, const half* __restrict__ Q,
         for (int c = tid; c < BC * D / 8; c += T) {
             int b = c / (D / 8), d = c % (D / 8) * 8;
             bool in = j0 + b < kv_end;
-            size_t src = (size_t)(in ? j0 + b : 0) * kv_stride + d;
+            int row = in ? j0 + b : 0;
+            if (pages) row = pages[row / KV_PAGE] * KV_PAGE + row % KV_PAGE;
+            size_t src = (size_t)row * kv_stride + d;
             cp_async16(sK + swz<D>(b, d), K + src, in);
             cp_async16(sV + swz<D>(b, d), V + src, in);
         }
@@ -704,12 +709,12 @@ bool flash_prefill_supported(int num_q_heads, int num_kv_heads, int head_dim) {
 
 void launch_flash_prefill(half* out, const half* Q, const half* K, const half* V,
                           int seq_len, int kv_len, int num_q_heads, int num_kv_heads,
-                          int head_dim, float scale) {
+                          int head_dim, float scale, const int* pages) {
     (void)head_dim;  // fixed by flash_prefill_supported
     constexpr size_t smem = (size_t)fa::SMEM_HALVES * sizeof(half);  // 32 KB
     dim3 grid(cdiv(seq_len, fa::BR), num_q_heads);
     flash_prefill_kernel<<<grid, fa::T, smem>>>(out, Q, K, V, seq_len, kv_len,
-                                                num_q_heads, num_kv_heads, scale);
+                                                num_q_heads, num_kv_heads, scale, pages);
 }
 
 bool flash_decode_supported(int num_q_heads, int num_kv_heads, int head_dim) {

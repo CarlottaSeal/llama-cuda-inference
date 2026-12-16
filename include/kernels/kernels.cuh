@@ -109,8 +109,10 @@ void launch_gemm_mma_swiglu(half* out, const half* A, const half* B_gate_up, int
 void launch_attention_naive(half* out, const half* Q, const half* K, const half* V, int seq_len, int kv_len, int num_q_heads, int num_kv_heads, int head_dim, float scale);
 void launch_flash_attention_gqa(half* out, const half* Q, const half* K, const half* V, int seq_len, int kv_len, int num_q_heads, int num_kv_heads, int head_dim, float scale);
 // Tensor Core prefill attention (FlashAttention-lite v5 port), causal, GQA, head_dim 64.
+// The seq_len queries are the last positions of kv_len. With pages (one row of a page
+// table) K/V are a paged pool, otherwise contiguous rows.
 bool flash_prefill_supported(int num_q_heads, int num_kv_heads, int head_dim);
-void launch_flash_prefill(half* out, const half* Q, const half* K, const half* V, int seq_len, int kv_len, int num_q_heads, int num_kv_heads, int head_dim, float scale);
+void launch_flash_prefill(half* out, const half* Q, const half* K, const half* V, int seq_len, int kv_len, int num_q_heads, int num_kv_heads, int head_dim, float scale, const int* pages = nullptr);
 // Split-KV decode attention (seq_len = 1): head_dim 64, 4 Q heads per KV head, <= 8 KV heads.
 bool flash_decode_supported(int num_q_heads, int num_kv_heads, int head_dim);
 void launch_flash_decode(half* out, const half* Q, const half* K, const half* V, int kv_len, int num_q_heads, int num_kv_heads, int head_dim, float scale);

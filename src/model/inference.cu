@@ -18,6 +18,7 @@
 // ============================================================
 
 #include "model/inference.h"
+#include "kernels/rope_freq.cuh"
 #include "kernels/kernels.cuh"
 #include "utils/cuda_utils.cuh"
 
@@ -159,6 +160,32 @@ static void launch_qkv_split(half* q, half* k_dst, half* v_dst, const half* qkv,
     qkv_split_kernel<<<cdiv(n2, 256), 256>>>(q, k_dst, v_dst, qkv, seq_len, d_pos);
 }
 
+// Mixed step: row r's Q goes to q, rotated at position pos[r]; its K (rotated) and V go to
+// pool row prow[r]. Same rotation as rope_kernel. One block per row.
+__global__ void mix_qkv_rope_kernel(half* q, half* k_cache, half* v_cache, const half* qkv,
+                                    const int* pos, const int* prow, float theta, RopeScaling sc) {
+    using C = LlamaConfig;
+    constexpr int HALF = C::head_dim / 2, QP = C::num_q_heads * HALF, KP = C::num_kv_heads * HALF;
+    const int r = blockIdx.x;
+    const float p = (float)pos[r];
+    const half* src = qkv + (size_t)r * C::qkv_dim;
+    half* dq = q + (size_t)r * C::q_dim;
+    half* dk = k_cache + (size_t)prow[r] * C::kv_dim;
+    half* dv = v_cache + (size_t)prow[r] * C::kv_dim;
+    for (int i = threadIdx.x; i < QP + KP; i += blockDim.x) {
+        const bool is_q = i < QP;
+        const int j = is_q ? i : i - QP, pair = j % HALF, base = j / HALF * C::head_dim + pair;
+        const half* s = src + (is_q ? 0 : C::q_dim) + base;
+        half* d = (is_q ? dq : dk) + base;
+        const float angle = p * rope_freq(pair, C::head_dim, theta, sc);
+        const float c = cosf(angle), sn = sinf(angle);
+        const float x0 = __half2float(s[0]), x1 = __half2float(s[HALF]);
+        d[0]    = __float2half(x0 * c - x1 * sn);
+        d[HALF] = __float2half(x0 * sn + x1 * c);
+    }
+    for (int i = threadIdx.x; i < C::kv_dim; i += blockDim.x) dv[i] = src[C::q_dim + C::kv_dim + i];
+}
+
 // Quantized cache: a decode step's kv lengths, d_pos + 1
 __global__ void kv_lens_kernel(int* lens, const int* d_pos, int nb) {
     if (threadIdx.x < nb) lens[threadIdx.x] = d_pos[threadIdx.x] + 1;
@@ -264,6 +291,10 @@ bool LlamaInference::init(int max_seq_len, int max_batch, int kv_pages) {
         decode_attn_reserve(max_batch_, C::num_kv_heads, C::gqa_ratio, max_seq_);
     }
     if (!kv_quant_) kv_cache_bytes_ = total - before;
+    alloc_i(&buf_.d_mix_tok, rows, "d_mix_tok");
+    alloc_i(&buf_.d_mix_pos, rows, "d_mix_pos");
+    alloc_i(&buf_.d_mix_prow, rows, "d_mix_prow");
+    alloc_i(&buf_.d_mix_out, max_batch_, "d_mix_out");
     alloc(&buf_.kv_stage_k, (size_t)max_seq_ * C::kv_dim, "kv_stage_k");
     alloc(&buf_.kv_stage_v, (size_t)max_seq_ * C::kv_dim, "kv_stage_v");
 
@@ -319,6 +350,10 @@ void LlamaInference::cleanup() {
     free_ptr(buf_.d_zero);
     free_ptr(buf_.d_lens);
     free_ptr(buf_.d_slot);
+    free_ptr(buf_.d_mix_tok);
+    free_ptr(buf_.d_mix_pos);
+    free_ptr(buf_.d_mix_prow);
+    free_ptr(buf_.d_mix_out);
 }
 
 // ============================================================
@@ -835,6 +870,70 @@ const int* LlamaInference::batch_wait(int k) {
     return h_batch_ + (k & 1) * MAX_DECODE_BATCH;
 }
 
+// One step of chunked prefill. Rows [0, nb) are decoding sequences (row b of the page
+// table, position d_pos[b]); rows [nb, rows) are the next positions of one prompt, whose
+// page table row is pf_pages and whose cache ends at kv_end after this chunk. d_mix_tok /
+// d_mix_pos / d_mix_prow hold every row's token, position and pool row. All rows go
+// through the prefill GEMMs together, so each weight is read once for the step. Logits
+// for the decode rows, and for the chunk's last row when it ends the prompt (last);
+// their argmax goes to d_mix_out.
+void LlamaInference::mixed_step(const LlamaWeights& weights, int nb, int rows, const int* pf_pages,
+                                int kv_end, bool last) {
+    using C = LlamaConfig;
+    const RopeScaling rs{C::rope_factor, C::rope_low_freq_factor, C::rope_high_freq_factor, C::rope_original_max_pos};
+    const float scale = 1.0f / sqrtf((float)C::head_dim);
+    auto mma = [&](const half* Cp, const half* A, const half* B, int N, int K) {
+        return rows > 1 && use_wmma_ && gemm_mma_supported(Cp, A, B, rows, N, K);
+    };
+    launch_embedding(buf_.hidden, weights.embedding, buf_.d_mix_tok, rows, C::hidden_size);
+    for (int l = 0; l < C::num_layers; l++) {
+        const auto& layer = weights.layers[l];
+        launch_rmsnorm(buf_.hidden2, buf_.hidden, layer.attn_norm, rows, C::hidden_size, C::rms_norm_eps);
+        gemm(buf_.qkv, buf_.hidden2, layer.qkv_proj, rows, C::qkv_dim, C::hidden_size);
+        mix_qkv_rope_kernel<<<rows, 256>>>(buf_.q, buf_.kv_cache_k[l], buf_.kv_cache_v[l], buf_.qkv,
+                                          buf_.d_mix_pos, buf_.d_mix_prow, C::rope_theta, rs);
+        if (nb > 0)
+            launch_flash_decode_dev(buf_.attn_out, buf_.q, buf_.kv_cache_k[l], buf_.kv_cache_v[l], buf_.d_pos,
+                                    max_seq_, C::num_q_heads, C::num_kv_heads, C::head_dim, scale, nb,
+                                    buf_.d_pages, page_stride_);
+        launch_flash_prefill(buf_.attn_out + (size_t)nb * C::q_dim, buf_.q + (size_t)nb * C::q_dim,
+                             buf_.kv_cache_k[l], buf_.kv_cache_v[l], rows - nb, kv_end,
+                             C::num_q_heads, C::num_kv_heads, C::head_dim, scale, pf_pages);
+
+        if (mma(buf_.hidden, buf_.attn_out, layer.o_proj, C::hidden_size, C::q_dim)) {
+            launch_gemm_mma_residual(buf_.hidden, buf_.attn_out, layer.o_proj, rows, C::hidden_size, C::q_dim);
+        } else {
+            gemm(buf_.ffn_out, buf_.attn_out, layer.o_proj, rows, C::hidden_size, C::q_dim);
+            launch_residual_add(buf_.hidden, buf_.hidden, buf_.ffn_out, rows * C::hidden_size);
+        }
+        launch_rmsnorm(buf_.hidden2, buf_.hidden, layer.ffn_norm, rows, C::hidden_size, C::rms_norm_eps);
+        if (mma(buf_.gate, buf_.hidden2, layer.gate_up_proj, 2 * C::intermediate_size, C::hidden_size)) {
+            launch_gemm_mma_swiglu(buf_.gate, buf_.hidden2, layer.gate_up_proj, rows, C::intermediate_size,
+                                   C::hidden_size);
+        } else {
+            gemm(buf_.gate_up, buf_.hidden2, layer.gate_up_proj, rows, 2 * C::intermediate_size, C::hidden_size);
+            launch_silu_mul_interleaved(buf_.gate, buf_.gate_up, rows, C::intermediate_size);
+        }
+        if (mma(buf_.hidden, buf_.gate, layer.down_proj, C::hidden_size, C::intermediate_size)) {
+            launch_gemm_mma_residual(buf_.hidden, buf_.gate, layer.down_proj, rows, C::hidden_size,
+                                     C::intermediate_size);
+        } else {
+            gemm(buf_.ffn_out, buf_.gate, layer.down_proj, rows, C::hidden_size, C::intermediate_size);
+            launch_residual_add(buf_.hidden, buf_.hidden, buf_.ffn_out, rows * C::hidden_size);
+        }
+    }
+    // The rows that get logits must be contiguous: the chunk's last row moves up to row nb
+    const int nl = nb + (last ? 1 : 0);
+    if (last && rows - 1 != nb)
+        CUDA_CHECK(cudaMemcpyAsync(buf_.hidden + (size_t)nb * C::hidden_size,
+                                   buf_.hidden + (size_t)(rows - 1) * C::hidden_size,
+                                   C::hidden_size * sizeof(half), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+    if (nl == 0) return;
+    launch_gemv(buf_.logits_half, buf_.hidden, weights.lm_head, C::vocab_size, C::hidden_size,
+                weights.final_norm, C::rms_norm_eps, nl);
+    launch_argmax(buf_.d_mix_out, nullptr, nullptr, max_seq_, nl, nullptr);
+}
+
 LlamaInference::BatchStats LlamaInference::generate_batch(
         const LlamaWeights& weights, const std::vector<std::vector<int>>& prompts, const std::vector<int>& max_new,
         int max_rows, const std::function<bool(int, int)>& on_token, bool refill, bool prefix_cache) {
@@ -913,11 +1012,112 @@ LlamaInference::BatchStats LlamaInference::generate_batch(
         }
     };
 
-    std::vector<int> h_pos, h_tok, h_pages, h_slot;
+    // Chunked prefill: one prompt at a time is prefilled in pieces, each piece in a step
+    // together with the decoding rows (mixed_step); it joins them when its prompt is done
+    const bool chunked = chunk_ > 0 && refill && !kv_quant_;
+    const int budget_rows = std::min(chunk_, max_seq_);
+    if (chunked && budget_rows <= max_rows) {
+        fprintf(stderr, "generate_batch: the chunk budget (%d) must exceed the rows (%d)\n", chunk_, max_rows);
+        exit(1);
+    }
+    Row pf{};
+    bool pf_on = false;
+    int pf_done = 0;
+    auto start_prefill = [&]() {
+        if (pf_on || (int)rows.size() >= max_rows || next >= n) return;
+        const std::vector<int>& p = prompts[next];
+        const int len = (int)p.size();
+        const int budget = std::min(max_new[next], max_seq_ - len);
+        if (len < 1 || budget < 1) {
+            fprintf(stderr, "generate_batch: prompt %d (%d tokens) skipped, max_seq is %d\n", next, len, max_seq_);
+            next++;
+            return;
+        }
+        std::vector<int> shared = pool.match(p, len - 1);
+        const int need = cdiv(len + budget, KV_PAGE) - (int)shared.size();
+        if (pool.available() < need) {
+            pool.release(shared);
+            if (rows.empty()) {
+                fprintf(stderr, "generate_batch: prompt %d needs %d KV pages, the pool has %d\n", next, need, kv_pages_);
+                exit(1);
+            }
+            return;
+        }
+        pf = Row{next++, len, 0, budget, std::move(shared)};
+        pf_done = (int)pf.pages.size() * KV_PAGE;
+        for (int i = 0; i < need; i++) pf.pages.push_back(pool.alloc());
+        st.peak_pages = std::max(st.peak_pages, pool.held());
+        st.cached_tokens += pf_done;
+        st.prefill_tokens += len - pf_done;
+        pf_on = true;
+    };
+    auto pool_row = [](const Row& r, int pos) { return r.pages[pos / KV_PAGE] * KV_PAGE + pos % KV_PAGE; };
+
+    std::vector<int> h_pos, h_tok, h_pages, h_slot, h_prow, h_out;
     for (;;) {
-        admit();
-        if (rows.empty()) break;
+        if (chunked) start_prefill();
+        else         admit();
+        if (rows.empty() && !pf_on) break;
         const int nb = (int)rows.size();
+
+        if (pf_on) {
+            auto t0 = std::chrono::high_resolution_clock::now();
+            const std::vector<int>& p = prompts[pf.seq];
+            const int len = (int)p.size(), take = std::min(budget_rows - nb, len - pf_done), T = nb + take;
+            const bool last = pf_done + take == len;
+            h_tok.assign(T, 0); h_pos.assign(T, 0); h_prow.assign(T, 0);
+            h_pages.assign((size_t)(nb + 1) * page_stride_, 0);
+            for (int b = 0; b <= nb; b++) {
+                const Row& r = b < nb ? rows[b] : pf;
+                std::copy(r.pages.begin(), r.pages.end(), h_pages.begin() + (size_t)b * page_stride_);
+            }
+            for (int b = 0; b < nb; b++)
+                h_tok[b] = rows[b].tok, h_pos[b] = rows[b].pos, h_prow[b] = pool_row(rows[b], rows[b].pos);
+            for (int j = 0; j < take; j++) {
+                const int pos = pf_done + j;
+                h_tok[nb + j] = p[pos], h_pos[nb + j] = pos, h_prow[nb + j] = pool_row(pf, pos);
+            }
+            CUDA_CHECK(cudaMemcpy(buf_.d_pages, h_pages.data(), h_pages.size() * sizeof(int), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(buf_.d_mix_tok, h_tok.data(), T * sizeof(int), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(buf_.d_mix_pos, h_pos.data(), T * sizeof(int), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(buf_.d_mix_prow, h_prow.data(), T * sizeof(int), cudaMemcpyHostToDevice));
+            if (nb) CUDA_CHECK(cudaMemcpy(buf_.d_pos, h_pos.data(), nb * sizeof(int), cudaMemcpyHostToDevice));
+            mixed_step(weights, nb, T, buf_.d_pages + (size_t)nb * page_stride_, pf_done + take, last);
+            const int nl = nb + (last ? 1 : 0);
+            h_out.assign(nl, 0);
+            if (nl) CUDA_CHECK(cudaMemcpyAsync(h_out.data(), buf_.d_mix_out, nl * sizeof(int), cudaMemcpyDeviceToHost,
+                                               cudaStreamPerThread));
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+            st.mixed_steps++;
+            st.steps++;
+            st.row_steps += nb;
+
+            for (int b = 0; b < nb; b++) {
+                Row& r = rows[b];
+                r.pos++;
+                r.tok = h_out[b];
+                r.left--;
+                if (!on_token(r.seq, r.tok)) r.left = 0;
+            }
+            pf_done += take;
+            if (last) {
+                pf.tok = h_out[nb];
+                pool.publish(p, pf.pages, len / KV_PAGE);
+                pf.left--;
+                if (!on_token(pf.seq, pf.tok)) pf.left = 0;
+                if (pf.left == 0) pool.release(pf.pages);
+                else              rows.push_back(std::move(pf));
+                pf_on = false;
+            }
+            std::vector<Row> keep;
+            for (Row& r : rows) {
+                if (r.left == 0) pool.release(r.pages);
+                else             keep.push_back(std::move(r));
+            }
+            rows.swap(keep);
+            st.mixed_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+            continue;
+        }
 
         // Rows are packed 0..nb-1: rewrite every row's state
         h_pos.assign(nb, 0); h_tok.assign(nb, 0); h_slot.assign(nb, 0); h_pages.assign((size_t)nb * page_stride_, 0);

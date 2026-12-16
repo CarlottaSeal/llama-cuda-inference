@@ -65,6 +65,12 @@ struct InferenceBuffers {
     int* d_lens;        // [max_batch] kv length of each row in the current step
     int* d_slot;        // [max_batch] KIVI4 residual slot of each row
 
+    // Chunked prefill: a mixed step's rows (decode rows, then the chunk)
+    int* d_mix_tok;     // [max_seq] input token of each row
+    int* d_mix_pos;     // [max_seq] its position
+    int* d_mix_prow;    // [max_seq] the pool row its K/V go to
+    int* d_mix_out;     // [max_batch] next token of the rows that get logits
+
     // Token IDs on GPU
     int* token_ids;     // [max_seq]
 
@@ -112,6 +118,10 @@ public:
     bool kv_quant() const { return kv_quant_; }
     double kv_cache_mb() const { return kv_cache_bytes_ / (1024.0 * 1024.0); }
 
+    // Chunked prefill in generate_batch: a prompt is prefilled in pieces, each in one step
+    // with the decoding rows, at most `tokens` rows per step (0 = whole prompts, alone)
+    void set_prefill_chunk(int tokens) { chunk_ = tokens; }
+
     // Use flash attention instead of naive
     void set_use_flash(bool use_flash) { use_flash_ = use_flash; }
 
@@ -152,6 +162,8 @@ public:
         int prefill_tokens = 0; // prompt tokens prefilled
         int cached_tokens = 0;  // prompt tokens whose K/V came from cached pages
         double prefill_ms = 0;  // host time in admissions (prefill + first token)
+        int mixed_steps = 0;    // chunked prefill: steps that carried a prompt chunk
+        double mixed_ms = 0;    // host time in those steps
     };
     BatchStats generate_batch(const LlamaWeights& weights, const std::vector<std::vector<int>>& prompts,
                               const std::vector<int>& max_new, int max_rows,
@@ -173,6 +185,7 @@ private:
     int kv_pages_ = 0;
     int page_stride_ = 0;          // page table entries per row: pages of a max_seq sequence
     int kv_len_ = 0;
+    int chunk_ = 0;
     bool kv_quant_ = false;
     KvType kv_type_ = KvType::FP16;
     size_t kv_cache_bytes_ = 0;
@@ -205,6 +218,7 @@ private:
                       int nb = 1, const int* pages = nullptr);
     bool batch_supported() const;
     void batch_step(const LlamaWeights& weights, int nb);
+    void mixed_step(const LlamaWeights& weights, int nb, int rows, const int* pf_pages, int kv_end, bool last);
 
     // Graph-mode decode helpers (non-template parts of decode_greedy)
     bool graph_decode_ready(const LlamaWeights& weights);

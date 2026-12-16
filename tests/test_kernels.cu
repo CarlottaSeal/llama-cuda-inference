@@ -2,6 +2,7 @@
 #include "utils/cuda_utils.cuh"
 #include <cstdio>
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 // ============================================================
@@ -1854,7 +1855,7 @@ bool test_batched_decode() {
 }
 
 bool test_flash_prefill() {
-    printf("Testing Tensor Core prefill attention... ");
+    printf("Testing Tensor Core prefill attention (contiguous and paged K/V)... ");
 
     // {seq_len, start_pos}: short prompt, one exact block, a block + 1 row,
     // ragged, and chunked prefill where queries start partway into the cache.
@@ -1891,7 +1892,35 @@ bool test_flash_prefill() {
         CUDA_CHECK(cudaDeviceSynchronize());
         std::vector<half> h_O(q_n);
         CUDA_CHECK(cudaMemcpy(h_O.data(), d_O, q_n * sizeof(half), cudaMemcpyDeviceToHost));
+
+        // Paged: the same K/V scattered over a pool in shuffled pages, the unused pages NaN;
+        // the output must be bit-identical to the contiguous one
+        const int np = (KV + KV_PAGE - 1) / KV_PAGE, pool_pages = 2 * np + 1, row = NKVH * HD;
+        std::vector<int> pg(np);
+        for (int i = 0; i < np; i++) pg[i] = 2 * (np - 1 - i) + 1;   // reversed, odd pages; even ones stay NaN
+        std::vector<half> pk((size_t)pool_pages * KV_PAGE * row, __float2half(NAN)), pv = pk;
+        for (int p = 0; p < KV; p++)
+            for (int d = 0; d < row; d++) {
+                const size_t dst = ((size_t)pg[p / KV_PAGE] * KV_PAGE + p % KV_PAGE) * row + d;
+                pk[dst] = h_K_h[(size_t)p * row + d];
+                pv[dst] = h_V_h[(size_t)p * row + d];
+            }
+        half *d_PK, *d_PV;
+        int* d_pg;
+        CUDA_CHECK(cudaMalloc(&d_PK, pk.size() * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_PV, pv.size() * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_pg, np * sizeof(int)));
+        CUDA_CHECK(cudaMemcpy(d_PK, pk.data(), pk.size() * sizeof(half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_PV, pv.data(), pv.size() * sizeof(half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_pg, pg.data(), np * sizeof(int), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_O, 0xff, q_n * sizeof(half)));
+        launch_flash_prefill(d_O, d_Q, d_PK, d_PV, S, KV, NQH, NKVH, HD, SCALE, d_pg);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<half> h_P(q_n);
+        CUDA_CHECK(cudaMemcpy(h_P.data(), d_O, q_n * sizeof(half), cudaMemcpyDeviceToHost));
+        cudaFree(d_PK); cudaFree(d_PV); cudaFree(d_pg);
         cudaFree(d_Q); cudaFree(d_K); cudaFree(d_V); cudaFree(d_O);
+        TEST_ASSERT(memcmp(h_P.data(), h_O.data(), q_n * sizeof(half)) == 0, "paged K/V output differs from contiguous");
 
         for (size_t i = 0; i < q_n; i++) {
             float got = __half2float(h_O[i]);
